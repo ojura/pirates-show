@@ -432,8 +432,11 @@ struct AudioAnalyzer {
     void load(const std::string& path) {
         std::ifstream f(path, std::ios::binary);
         if (!f) return;
+        f.seekg(0, std::ios::end);
+        const std::streamoff bytes = f.tellg();
+        if (bytes <= 44) return;
         f.seekg(44); // standard PCM WAV header
-        std::vector<int16_t> raw(44100 * 86 * 2);
+        std::vector<int16_t> raw(size_t(bytes - 44) / sizeof(int16_t));
         f.read(reinterpret_cast<char*>(raw.data()), raw.size() * sizeof(int16_t));
         size_t got = size_t(f.gcount()) / sizeof(int16_t);
         size_t frames = got / 2;
@@ -1416,9 +1419,25 @@ static inline float sd_box_taper(float lx, float ly) {
     return std::hypot(ox, oy) + std::min(std::max(dx, dy), 0.0f);
 }
 
+// Fades everything drawn since `before` was copied as one finished picture. Fading each layer on its own
+// would let the layers behind show through the ones in front until the fade ends.
+static void fade_group(Canvas& cv, const Canvas& before, float opacity) {
+    for (size_t i = 0; i < cv.r.size(); ++i) {
+        cv.r[i] = lerpf(before.r[i], cv.r[i], opacity);
+        cv.g[i] = lerpf(before.g[i], cv.g[i], opacity);
+        cv.b[i] = lerpf(before.b[i], cv.b[i], opacity);
+    }
+}
+
 static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
-                             bool cursed_emerald, float alpha) {
-    if (alpha <= 0.01f) return;
+                             bool cursed_emerald, float opacity) {
+    if (opacity <= 0.01f) return;
+    if (opacity < 1.0f) {
+        const Canvas before = cv;
+        draw_jolly_roger(cv, cx, cy, sc, t, cursed_emerald, 1.0f);
+        fade_group(cv, before, opacity);
+        return;
+    }
 
     // -------------------------------------------------------------------------
     // 1) Symmetrical Crossed Forged Cutlasses (clean X framing behind skull)
@@ -1476,7 +1495,7 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
                 // Soft dark forged contour halo fading continuously (zero seam pop!)
                 float b_cov = 1.0f - smoothstep(-b_aa, b_aa, d_blade);
                 float out_cov = 1.0f - smoothstep(0.0f, 0.62f, d_blade);
-                float sh_a = out_cov * (1.0f - b_cov) * 0.68f * alpha;
+                float sh_a = out_cov * (1.0f - b_cov) * 0.68f;
                 if (sh_a > 0.001f) cv.blend_px(x, y, {0.02f, 0.02f, 0.04f}, sh_a);
                 if (b_cov <= 0.001f) continue;
 
@@ -1499,7 +1518,7 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
                 // Sweeping glint wash across the beveled steel flat
                 col = col + Color{0.92f, 0.96f, 1.0f} * (sh * 0.24f * (0.4f + 0.6f * bevel_t));
 
-                cv.blend_px(x, y, col, b_cov * alpha);
+                cv.blend_px(x, y, col, b_cov);
             }
         }
 
@@ -1510,19 +1529,19 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
             pt(-22.0f, -4.8f), pt(-20.4f, -2.4f), pt(-20.0f, 0.0f),
             pt(-20.4f,  2.6f), pt(-22.0f,  5.0f), pt(-23.6f, 2.8f), pt(-23.5f, -2.8f)
         };
-        cv.fill_poly(cup, brass_lo, alpha * 0.96f);
-        cv.draw_thick_line(g_top.first, g_top.second, g_mid.first, g_mid.second, 1.45f * sc, brass_hi, alpha);
-        cv.draw_thick_line(g_mid.first, g_mid.second, g_bot.first, g_bot.second, 1.50f * sc, brass_hi, alpha);
-        cv.draw_thick_line(g_bot.first, g_bot.second, k_mid.first, k_mid.second, 1.05f * sc, brass_lo, alpha);
-        cv.draw_thick_line(k_mid.first, k_mid.second, h_end.first, h_end.second, 1.05f * sc, brass_hi, alpha * 0.90f);
-        cv.draw_thick_line(h_beg.first, h_beg.second, h_end.first, h_end.second, 2.35f * sc, grip_col, alpha);
+        cv.fill_poly(cup, brass_lo, 0.96f);
+        cv.draw_thick_line(g_top.first, g_top.second, g_mid.first, g_mid.second, 1.45f * sc, brass_hi, 1.0f);
+        cv.draw_thick_line(g_mid.first, g_mid.second, g_bot.first, g_bot.second, 1.50f * sc, brass_hi, 1.0f);
+        cv.draw_thick_line(g_bot.first, g_bot.second, k_mid.first, k_mid.second, 1.05f * sc, brass_lo, 1.0f);
+        cv.draw_thick_line(k_mid.first, k_mid.second, h_end.first, h_end.second, 1.05f * sc, brass_hi, 0.90f);
+        cv.draw_thick_line(h_beg.first, h_beg.second, h_end.first, h_end.second, 2.35f * sc, grip_col, 1.0f);
         for (int r = 1; r <= 3; ++r) {
             float u = lerpf(-23.2f, -29.2f, float(r) / 4.0f);
             auto r0 = pt(u, -1.2f), r1 = pt(u, 1.2f);
-            cv.draw_thick_line(r0.first, r0.second, r1.first, r1.second, 0.55f * sc, brass_lo, alpha * 0.72f);
+            cv.draw_thick_line(r0.first, r0.second, r1.first, r1.second, 0.55f * sc, brass_lo, 0.72f);
         }
-        cv.fill_circle(h_end.first, h_end.second, 2.15f * sc, brass_lo, alpha);
-        cv.fill_circle(h_end.first - 0.3f * sc, h_end.second - 0.3f * sc, 1.30f * sc, brass_hi, alpha);
+        cv.fill_circle(h_end.first, h_end.second, 2.15f * sc, brass_lo, 1.0f);
+        cv.fill_circle(h_end.first - 0.3f * sc, h_end.second - 0.3f * sc, 1.30f * sc, brass_hi, 1.0f);
     }
 
     // -------------------------------------------------------------------------
@@ -1547,13 +1566,13 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
             wp(22.5f, -7.6f + fl2 * 0.65f), wp(19.6f, -5.6f + fl2 * 0.5f),
             wp(15.6f, -7.5f + fl1 * 0.3f), wp(10.8f, -6.8f)
         };
-        cv.fill_poly(tail_back,  band_deep, alpha * 0.94f);
-        cv.fill_poly(tail_front, band_mid,  alpha * 0.96f);
+        cv.fill_poly(tail_back,  band_deep, 0.94f);
+        cv.fill_poly(tail_front, band_mid,  0.96f);
         auto ts0 = wp(12.2f, -8.8f), ts1 = wp(20.6f, -7.1f + fl2 * 0.55f);
-        cv.draw_thick_line(ts0.first, ts0.second, ts1.first, ts1.second, 0.72f * sc, band_hi, alpha * 0.75f);
+        cv.draw_thick_line(ts0.first, ts0.second, ts1.first, ts1.second, 0.72f * sc, band_hi, 0.75f);
         auto kn = wp(11.4f, -8.2f);
-        cv.fill_circle(kn.first, kn.second, 2.15f * sc, band_deep, alpha);
-        cv.fill_circle(kn.first - 0.25f * sc, kn.second - 0.25f * sc, 1.45f * sc, band_mid, alpha);
+        cv.fill_circle(kn.first, kn.second, 2.15f * sc, band_deep, 1.0f);
+        cv.fill_circle(kn.first - 0.25f * sc, kn.second - 0.25f * sc, 1.45f * sc, band_mid, 1.0f);
     }
 
     // -------------------------------------------------------------------------
@@ -1652,13 +1671,13 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
             // (eliminates the ds == aa_px discontinuity that flickered bright cutlass pixels by 0.44x!)
             float cov = 1.0f - smoothstep(-aa_px, aa_px, ds);
             float sh_outer = 1.0f - smoothstep(0.0f, 1.55f, ds);
-            float sh_eff = sh_outer * (1.0f - cov) * 0.52f * alpha;
+            float sh_eff = sh_outer * (1.0f - cov) * 0.52f;
             if (sh_eff > 0.001f) {
                 cv.blend_px(x, y, {0.01f, 0.01f, 0.025f}, sh_eff);
             }
             if (ds > aa_px) continue;
 
-            float px_a = cov * alpha;
+            float px_a = cov;
             float ax = std::fabs(lx);
 
             // Finite-difference 3D surface normal from our sculpted classic heightfield
@@ -1769,8 +1788,8 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
 
     // Menacing tight halos deep inside the big eye sockets (keeps outer dark socket ring crisp!)
     Color eye_glow = cursed_emerald ? Color{0.10f, 1.0f, 0.55f} : Color{1.0f, 0.65f, 0.14f};
-    cv.glow_circle(cx - 4.8f * sc, cy - 0.8f * sc, 5.4f * sc, eye_glow, (0.42f + 0.20f * pulse) * alpha);
-    cv.glow_circle(cx + 4.8f * sc, cy - 0.8f * sc, 5.4f * sc, eye_glow, (0.42f + 0.20f * pulse) * alpha);
+    cv.glow_circle(cx - 4.8f * sc, cy - 0.8f * sc, 5.4f * sc, eye_glow, (0.42f + 0.20f * pulse));
+    cv.glow_circle(cx + 4.8f * sc, cy - 0.8f * sc, 5.4f * sc, eye_glow, (0.42f + 0.20f * pulse));
 }
 
 // 3D Rotating Aztec Gold Medallion (Act 3)
@@ -4876,24 +4895,26 @@ int main(int argc, char** argv) {
                     cv.set_px(x, y, bg);
                 }
             }
+            // Stars, compass rose, glow and crest are drawn solid and fade in as one picture
+            const Canvas night_sky = cv;
             for (const auto& s : stars) {
                 int sx = int(s.x * W), sy = int(s.y * H * 1.5f);
                 float tw = 0.5f + 0.5f * std::sin(t * 3.0f + s.ph);
-                cv.add_px(sx, sy, {0.95f, 0.92f, 0.80f}, s.b * tw * 0.85f * vis);
+                cv.add_px(sx, sy, {0.95f, 0.92f, 0.80f}, s.b * tw * 0.85f);
             }
 
             // Slowly rotating golden compass-rose medallion halo behind the Jolly Roger crest!
             float cx = W * 0.50f, cy = H * 0.43f;
             float rose_r = 28.0f * sc;
-            cv.draw_ring(cx, cy, rose_r, 1.1f * sc, {0.85f, 0.62f, 0.18f}, 0.32f * vis, true);
-            cv.draw_ring(cx, cy, rose_r * 0.84f, 0.8f * sc, {0.95f, 0.76f, 0.28f}, 0.25f * vis, true);
+            cv.draw_ring(cx, cy, rose_r, 1.1f * sc, {0.85f, 0.62f, 0.18f}, 0.32f, true);
+            cv.draw_ring(cx, cy, rose_r * 0.84f, 0.8f * sc, {0.95f, 0.76f, 0.28f}, 0.25f, true);
             for (int k = 0; k < 16; ++k) {
                 float ang = k * (2.0f * PI / 16.0f) + t * 0.18f;
                 float r0  = (k % 2 == 0) ? rose_r * 0.84f : rose_r * 0.90f;
                 float r1  = (k % 2 == 0) ? rose_r * 1.18f : rose_r * 1.06f;
                 cv.draw_thick_line(cx + std::cos(ang)*r0, cy + std::sin(ang)*r0,
                                    cx + std::cos(ang)*r1, cy + std::sin(ang)*r1,
-                                   (k % 2 == 0 ? 1.1f : 0.7f) * sc, {1.0f, 0.82f, 0.30f}, 0.38f * vis, true);
+                                   (k % 2 == 0 ? 1.1f : 0.7f) * sc, {1.0f, 0.82f, 0.30f}, 0.38f, true);
             }
 
             // Golden embers drifting gently upward
@@ -4904,8 +4925,9 @@ int main(int argc, char** argv) {
 
             // Grand Jolly Roger Crest!
             float j_sc = (1.16f + smooth_bass * 0.05f) * sc;
-            cv.glow_circle(cx, cy, 32.0f * sc, {0.95f, 0.62f, 0.15f}, 0.30f * vis);
-            draw_jolly_roger(cv, cx, cy, j_sc, t, false, vis);
+            cv.glow_circle(cx, cy, 32.0f * sc, {0.95f, 0.62f, 0.15f}, 0.30f);
+            draw_jolly_roger(cv, cx, cy, j_sc, t, false, 1.0f);
+            fade_group(cv, night_sky, vis);
 
             int t_sc = std::max(1, int(std::round(W / 125.0f)));
             draw_text_centered(cv, "PIRATES OF THE CARIBBEAN", H * 0.11f, t_sc,
@@ -5030,7 +5052,8 @@ int main(int argc, char** argv) {
             }
             // Top HUD bar: Act Title + Timestamp / FPS (with collision guard)
             char r_hud[64];
-            std::snprintf(r_hud, sizeof(r_hud), "%02d:%02d / 01:26 60FPS", int(t)/60, int(t)%60);
+            std::snprintf(r_hud, sizeof(r_hud), "%02d:%02d / %02d:%02d 60FPS", int(t)/60, int(t)%60,
+                          int(TOTAL_DUR)/60, int(TOTAL_DUR)%60);
             int rw = int(std::strlen(r_hud)) * 6 - 1;
             int r_x = 316 - rw;
             int max_left_chars = std::max(4, (r_x - 10 - 4) / 6);
@@ -5094,8 +5117,8 @@ int main(int argc, char** argv) {
         out_buf.append("\x1b[48;2;8;10;16m\x1b[38;2;245;198;72m");
         char top_l[160], top_r[96];
         std::snprintf(top_l, sizeof(top_l), "  \xe2\x98\xa0  %s", act_title.c_str());
-        std::snprintf(top_r, sizeof(top_r), "[SPACE: CANNON | Q: EXIT]  %02d:%02d / 01:26  %2.0f FPS  ",
-                      int(t)/60, int(t)%60, fps_smooth);
+        std::snprintf(top_r, sizeof(top_r), "[SPACE: CANNON | Q: EXIT]  %02d:%02d / %02d:%02d  %2.0f FPS  ",
+                      int(t)/60, int(t)%60, int(TOTAL_DUR) / 60, int(TOTAL_DUR) % 60, fps_smooth);
         int tl_vis = int(act_title.size()) + 6;
         int tr_vis = int(std::strlen(top_r));
         out_buf.append(top_l);
