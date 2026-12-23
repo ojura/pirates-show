@@ -283,9 +283,8 @@ static const uint8_t* get_glyph(char ch) {
     return BLANK;
 }
 
-static void draw_text_centered(Canvas& cv, const std::string& text, float cy, int scale,
-                               const Color& top_col, const Color& bot_col, float alpha = 1.0f) {
-    if (alpha <= 0.01f || text.empty()) return;
+static void draw_text_line(Canvas& cv, const std::string& text, float cy, int scale,
+                           const Color& top_col, const Color& bot_col, float alpha) {
     int char_w = 6 * scale;
     int total_w = int(text.size()) * char_w - scale;
     int x0 = int(cv.W * 0.5f - total_w * 0.5f);
@@ -332,6 +331,55 @@ static void draw_text_centered(Canvas& cv, const std::string& text, float cy, in
                 }
             }
         }
+    }
+}
+
+static void draw_text_centered(Canvas& cv, const std::string& text, float cy, int scale,
+                               const Color& top_col, const Color& bot_col, float alpha = 1.0f) {
+    if (alpha <= 0.01f || text.empty()) return;
+    int max_w = std::max(24, int(cv.W * 0.90f));
+    // Clamp scale so single line fits if possible
+    while (scale > 1 && int(text.size()) * 6 * scale - scale > max_w) {
+        --scale;
+    }
+    int max_chars = std::max(8, (max_w + scale) / (6 * scale));
+    if (int(text.size()) <= max_chars) {
+        draw_text_line(cv, text, cy, scale, top_col, bot_col, alpha);
+        return;
+    }
+    // Auto-wrap into balanced centered lines on word boundaries
+    std::vector<std::string> lines;
+    std::string cur;
+    size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && text[i] == ' ') ++i;
+        size_t j = i;
+        while (j < text.size() && text[j] != ' ') ++j;
+        std::string word = text.substr(i, j - i);
+        if (word.empty()) break;
+        if (cur.empty()) {
+            cur = word;
+        } else if (int(cur.size() + 1 + word.size()) <= max_chars) {
+            cur += ' ' + word;
+        } else {
+            lines.push_back(cur);
+            cur = word;
+        }
+        i = j;
+    }
+    if (!cur.empty()) lines.push_back(cur);
+
+    float line_h = 9.0f * scale;
+    float start_y = cy - 0.5f * (float(lines.size()) - 1.0f) * line_h;
+    // Keep wrapped block safely inside canvas top/bottom
+    float min_y = 4.5f * scale + 1.0f;
+    float max_y = cv.H - 4.5f * scale - 1.0f;
+    if (start_y < min_y) start_y = min_y;
+    if (start_y + (float(lines.size()) - 1.0f) * line_h > max_y) {
+        start_y = std::max(min_y, max_y - (float(lines.size()) - 1.0f) * line_h);
+    }
+    for (size_t k = 0; k < lines.size(); ++k) {
+        draw_text_line(cv, lines[k], start_y + float(k) * line_h, scale, top_col, bot_col, alpha);
     }
 }
 
