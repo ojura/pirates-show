@@ -840,7 +840,8 @@ static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
 
             // 4) Crisp Wet Specular Glints & Lightning/Battle Highlights (matches Act I sparkle sharpness!)
             float wet_band   = smoothstep(0.40f, 0.82f, n_rip * 0.50f + n_glt * 0.50f);
-            float spark      = std::pow(clampf(n_glt * 0.64f + n_fine * 0.46f, 0.0f, 1.0f), 4.4f);
+            float chop_sp    = smoothstep(0.32f, 0.85f, chop_k);
+            float spark      = std::pow(clampf(n_glt * 0.64f + n_fine * 0.46f, 0.0f, 1.0f), 4.4f) * (0.14f + 0.86f * chop_sp);
             float slope_spec = clampf(0.48f - sl * 0.58f + std::exp(-dy_sc * 0.22f) * 0.46f, 0.08f, 1.28f);
             float spec_total = (0.16f * wet_band + 0.96f * spark + 0.32f * wet_band * std::exp(-dy_sc * 0.36f))
                              * slope_spec * (1.0f - depth * 0.58f);
@@ -2159,12 +2160,41 @@ static void draw_kraken_tentacle(Canvas& cv, const KrakenTentacle& td,
     }
 }
 
-// Draw AAA Kraken Background Tentacles + Towering Armored Mantle, Recessed Eyes & Curved-Fang Funnel Maw
+struct KrakenState {
+    float roar_amt       = 0.0f;
+    float rise           = 1.0f;
+    float death_fade     = 1.0f;
+    float l_flash        = 0.0f;
+    float blast_flinch   = 0.0f;
+    float inner_blast    = 0.0f;
+    float jaw_open_boost = 0.0f;
+    float chomp          = 0.0f;  // 0..1 jaws clamping violently shut
+    float bulge          = 0.0f;  // 0..1 swallowed barrel bulge inflating throat/mantle
+    float bulge_pos      = 0.0f;  // 0=mouth -> 1=deep mantle/stomach
+    float lunge          = 0.0f;  // 0..1 snapping toward Black Pearl to snatch barrel
+    float eye_shock      = 0.0f;  // 0..1 terrified wide-eyed pinpoint pupil reaction
+    float choke_tremor   = 0.0f;  // pre-detonation spasm tremor
+    float gill_vent      = 0.0f;  // 0..1 fire jets erupting out side gill slits
+    float drool_amt      = 0.0f;  // 0..1 thick glossy saliva strands stretching across jaws
+    float suction        = 0.0f;  // 0..1 vacuum vortex streaks spiraling into throat
+    float target_dx      = -1.0f; // normalized direction toward incoming bomb/ship
+    float target_dy      = 0.25f;
+};
+
 static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
-                             float roar_amt, float rise, float death_fade,
-                             float l_flash, float blast_flinch,
-                             float inner_blast = 0.0f, float jaw_open_boost = 0.0f) {
-    if (death_fade <= 0.01f) return;
+                             const KrakenState& ks) {
+    if (ks.death_fade <= 0.01f) return;
+
+    const float roar_amt     = ks.roar_amt;
+    const float rise         = ks.rise;
+    const float death_fade   = ks.death_fade;
+    const float l_flash      = ks.l_flash;
+    const float blast_flinch = ks.blast_flinch;
+    const float inner_blast  = ks.inner_blast;
+    const float chomp        = clampf(ks.chomp, 0.0f, 1.0f);
+    const float bulge        = clampf(ks.bulge, 0.0f, 1.0f);
+    const float lunge        = clampf(ks.lunge, 0.0f, 1.0f);
+    const float eye_shock    = clampf(ks.eye_shock, 0.0f, 1.0f);
 
     // 6 massive towering background tentacles framing the leviathan
     const KrakenTentacle bg_tents[6] = {
@@ -2180,35 +2210,42 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
     }
 
     // Colossal Armored Cephalopod Mantle / Head + Funnel Maw rising from the abyss!
-    float maw_open = std::max(roar_amt, jaw_open_boost);
+    float maw_open  = std::max(roar_amt, ks.jaw_open_boost);
+    float trem_x    = ks.choke_tremor * std::sin(t * 79.0f) * 1.45f * sc;
+    float trem_y    = ks.choke_tremor * std::cos(t * 97.0f) * 1.05f * sc;
+    float hcx       = cx - lunge * 6.5f * sc + trem_x;
     float body_rise = (1.0f - rise) * 34.0f * sc + (1.0f - death_fade) * 32.0f * sc + blast_flinch * 9.0f * sc;
-    float head_y = cy - 4.0f * sc - maw_open * 7.5f * sc + body_rise;
-    float maw_y  = cy + (11.5f - maw_open * 10.5f) * sc + body_rise;
-    float head_rx = 20.5f * sc;
-    float head_ry = 24.0f * sc;
+    float head_y    = cy - 4.0f * sc - maw_open * 6.5f * sc + lunge * 1.8f * sc + body_rise + trem_y;
+    float maw_y     = cy + (11.5f - maw_open * 9.2f + chomp * 2.2f) * sc + lunge * 2.4f * sc + body_rise + trem_y * 1.15f;
+    float head_rx   = (20.8f + bulge * 3.8f + inner_blast * 2.6f) * sc;
+    float head_ry   = (24.2f + bulge * 2.2f) * sc;
 
-    // 1) Per-pixel 3D Volumetric Armored Cranium / Finned Mantle (ribbed ridges, wet skin, lightning rim!)
+    // 1) Per-pixel 3D Volumetric Armored Cranium / Finned Mantle
+    //    (expands physically with a traveling barrel bulge & reveals glowing X-ray cracks!)
     {
-        int x0 = std::max(0, int(cx - head_rx * 1.45f));
-        int x1 = std::min(cv.W - 1, int(cx + head_rx * 1.45f));
-        int y0 = std::max(0, int(head_y - head_ry * 1.25f));
-        int y1 = std::min(cv.H - 1, int(maw_y + 18.0f * sc));
+        int x0 = std::max(0, int(hcx - head_rx * 1.55f));
+        int x1 = std::min(cv.W - 1, int(hcx + head_rx * 1.55f));
+        int y0 = std::max(0, int(head_y - head_ry * 1.28f));
+        int y1 = std::min(cv.H - 1, int(maw_y + 20.0f * sc));
 
-        Color m_abyss = {0.045f, 0.015f, 0.050f};
-        Color m_dark  = {0.135f, 0.042f, 0.115f};
-        Color m_mid   = {0.31f,  0.095f, 0.185f};
+        Color m_abyss = {0.042f, 0.014f, 0.048f};
+        Color m_dark  = {0.130f, 0.040f, 0.112f};
+        Color m_mid   = {0.305f, 0.092f, 0.180f};
         Color m_spec  = lerp_col({0.68f, 0.42f, 0.56f}, {0.90f, 0.96f, 1.0f}, 0.30f + 0.70f * l_flash);
         Color bio_c   = {1.0f, 0.34f, 0.10f};
+        Color char_c  = {0.05f, 0.02f, 0.02f};
+        float bulge_dy = lerpf(0.32f, 0.85f, ks.bulge_pos);
 
         for (int y = y0; y <= y1; ++y) {
             float dy = (y + 0.5f - head_y) / head_ry;
+            // Traveling throat/belly barrel lump sliding down the cephalopod neck!
+            float b_env = bulge * std::exp(-std::pow((dy - bulge_dy) / 0.28f, 2.0f));
             for (int x = x0; x <= x1; ++x) {
-                float dx = (x + 0.5f - cx) / head_rx;
-                // Tapered cephalopod dome: wider armored brow, pointed hooded crown, flaring side fins
+                float dx = (x + 0.5f - hcx) / head_rx;
                 float width_mod = 1.0f - 0.24f * clampf(-dy, 0.0f, 1.0f)
-                                + 0.22f * std::exp(-std::pow((dy + 0.45f) * 3.0f, 2.0f));
+                                + 0.22f * std::exp(-std::pow((dy + 0.45f) * 3.0f, 2.0f))
+                                + 0.24f * b_env;
                 float u = dx / std::max(0.35f, width_mod);
-                // Side jagged crown fins
                 float fin = std::exp(-std::pow((std::fabs(dx) - 0.95f) * 3.2f, 2.0f)
                                      - std::pow((dy + 0.55f) * 2.8f, 2.0f)) * 0.30f;
                 float r2 = u * u + dy * dy * 0.86f - fin;
@@ -2216,11 +2253,9 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
 
                 float edge_aa = clampf((1.0f - r2) * 8.0f, 0.0f, 1.0f);
                 float nz = std::sqrt(std::max(0.02f, 1.0f - clampf(r2, 0.0f, 0.99f)));
-                // Longitudinal chitinous ridges & organic pitted hide bumps
                 float ribs  = std::sin(u * 14.0f) * 0.14f + std::cos(dy * 12.0f + u * 6.0f) * 0.08f;
                 float nx_n  = clampf(u * 0.85f + ribs * 0.6f, -1.0f, 1.0f);
-                float ny_n  = clampf(dy * 0.72f - 0.20f, -1.0f, 1.0f);
-                // Overhead storm light + dramatic lightning rim light
+                float ny_n  = clampf(dy * 0.72f - 0.20f - b_env * 0.28f, -1.0f, 1.0f);
                 float ndotl = clampf(-nx_n * 0.30f - ny_n * 0.62f + nz * 0.68f, 0.0f, 1.2f);
                 float rim   = std::pow(clampf(1.0f - nz, 0.0f, 1.0f), 2.6f) * (0.45f + 1.15f * l_flash);
                 float spec  = std::pow(clampf(-nx_n * 0.25f - ny_n * 0.55f + nz * 0.80f, 0.0f, 1.0f), 14.0f);
@@ -2229,6 +2264,10 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
                 Color col = (shade < 0.45f)
                     ? lerp_col(m_abyss, m_dark, shade / 0.45f)
                     : lerp_col(m_dark,  m_mid,  clampf((shade - 0.45f) / 0.65f, 0.0f, 1.0f));
+                // Scorched dark skin around edges when bursting apart from within!
+                if (inner_blast > 0.1f) {
+                    col = lerp_col(col, char_c, inner_blast * 0.50f * (1.0f - nz * 0.4f));
+                }
                 col = col + m_spec * (spec * (0.40f + 0.65f * l_flash) + rim * 0.48f);
 
                 // Pulsing bioluminescent war-stripes flaring along the crown during roar!
@@ -2237,159 +2276,254 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
                     col = col + bio_c * (vein * roar_amt * 0.55f * (1.0f - std::fabs(u) * 0.5f));
                 }
 
-                // Bottom fades seamlessly into swirling whirlpool mist
-                float bot_fade = 1.0f - smoothstep(0.62f, 1.02f, dy);
-                cv.blend_px(x, y, col, edge_aa * death_fade * (0.25f + 0.75f * bot_fade));
+                // SUBSURFACE X-RAY MAGMA GLOW & FRACTURE VEINS glowing through stretched skin!
+                float xray_str = clampf(b_env * 1.15f + inner_blast * 0.95f * std::exp(-std::pow((dy - 0.48f) / 0.48f, 2.0f)), 0.0f, 1.35f);
+                if (xray_str > 0.03f) {
+                    float center_d = std::exp(-u * u * 2.2f);
+                    float crack_n  = vnoise2(u * 5.2f + 1.9f, dy * 6.4f - t * 1.8f);
+                    float crack    = smoothstep(0.66f, 0.88f, 1.0f - std::fabs(crack_n * 2.0f - 1.0f));
+                    float flick    = 0.72f + 0.28f * std::sin(t * 46.0f + dy * 9.0f);
+                    Color xcol = lerp_col({1.0f, 0.22f, 0.03f}, {1.0f, 0.88f, 0.34f},
+                                          clampf(crack * 0.75f + center_d * 0.45f * inner_blast, 0.0f, 1.0f));
+                    col = col + xcol * (xray_str * (0.28f * center_d + 0.88f * crack) * flick);
+                }
+
+                // Bright fiery rim around mantle edge during internal explosion for dramatic backlit horror!
+                if (inner_blast > 0.05f && nz < 0.45f) {
+                    float irim = (1.0f - nz / 0.45f);
+                    col = col + Color{1.0f, 0.42f, 0.08f} * (irim * irim * inner_blast * 0.75f);
+                }
+
+                float bot_fade = 1.0f - smoothstep(0.66f, 1.02f, dy);
+                cv.blend_px(x, y, col, edge_aa * death_fade * (0.30f + 0.70f * bot_fade));
             }
         }
     }
 
-    // 2) Deep Volumetric Abyssal Funnel Maw with fleshy folded lips & 3 concentric rings of CURVED FANGS!
-    float maw_rx = (13.8f + maw_open * 5.2f + inner_blast * 4.8f) * sc;
-    float maw_ry = (11.2f + maw_open * 4.4f + inner_blast * 4.2f) * sc;
+    // 1.5) Side Gill Blowout Vents: shoot blazing horizontal magma/steam jets out the neck!
+    if (ks.gill_vent > 0.02f) {
+        for (int s = -1; s <= 1; s += 2) {
+            float gx = hcx + s * head_rx * 0.86f;
+            float gy = maw_y + 1.5f * sc;
+            float jlen = (16.0f + 22.0f * ks.gill_vent) * sc;
+            float jw   = (2.8f + 2.4f * ks.gill_vent) * sc;
+            // Blazing outer flame tongue
+            std::vector<std::pair<float,float>> outer = {
+                {gx, gy - jw * 0.65f}, {gx + s * jlen, gy - jw * 0.15f + std::sin(t * 50.0f + s) * 1.8f * sc},
+                {gx + s * jlen * 0.92f, gy + jw * 0.25f}, {gx, gy + jw * 0.65f}
+            };
+            cv.fill_poly(outer, {1.0f, 0.34f, 0.05f}, ks.gill_vent * 0.85f * death_fade);
+            std::vector<std::pair<float,float>> core = {
+                {gx, gy - jw * 0.30f}, {gx + s * jlen * 0.62f, gy}, {gx, gy + jw * 0.30f}
+            };
+            cv.fill_poly(core, {1.0f, 0.96f, 0.72f}, ks.gill_vent * 0.92f * death_fade);
+            cv.glow_circle(gx + s * 2.0f * sc, gy, 8.5f * sc, {1.0f, 0.56f, 0.14f}, ks.gill_vent * 0.82f * death_fade);
+        }
+    }
+
+    // 2) Deep Volumetric Abyssal Funnel Maw with fleshy lips, curved hooked fangs, drool & suction!
+    float squash_y = 1.0f - chomp * 0.72f;
+    float widen_x  = 1.0f + chomp * 0.18f + bulge * 0.12f;
+    float maw_rx   = (13.6f + maw_open * 5.6f + inner_blast * 4.4f) * widen_x * sc;
+    float maw_ry   = std::max(3.2f * sc, (10.8f + maw_open * 5.2f + inner_blast * 4.0f) * squash_y * sc);
     {
-        int x0 = std::max(0, int(cx - maw_rx * 1.32f));
-        int x1 = std::min(cv.W - 1, int(cx + maw_rx * 1.32f));
-        int y0 = std::max(0, int(maw_y - maw_ry * 1.32f));
-        int y1 = std::min(cv.H - 1, int(maw_y + maw_ry * 1.32f));
+        int x0 = std::max(0, int(hcx - maw_rx * 1.36f));
+        int x1 = std::min(cv.W - 1, int(hcx + maw_rx * 1.36f));
+        int y0 = std::max(0, int(maw_y - maw_ry * 1.42f));
+        int y1 = std::min(cv.H - 1, int(maw_y + maw_ry * 1.42f));
         for (int y = y0; y <= y1; ++y) {
             float dy = (y + 0.5f - maw_y) / maw_ry;
             for (int x = x0; x <= x1; ++x) {
-                float dx = (x + 0.5f - cx) / maw_rx;
+                float dx = (x + 0.5f - hcx) / maw_rx;
                 float r  = std::sqrt(dx * dx + dy * dy);
                 float ang = std::atan2(dy, dx);
-                // Undulating muscular fleshy lip folds around the maw perimeter
-                float lip_wobble = 1.0f + 0.06f * std::sin(ang * 9.0f + t * 3.5f);
+                float lip_wobble = 1.0f + 0.055f * std::sin(ang * 9.0f + t * 3.8f);
                 float rn = r / lip_wobble;
-                if (rn > 1.24f) continue;
+                if (rn > 1.26f) continue;
 
-                if (rn > 0.92f) {
-                    // Thick fleshy scarred outer gum/lip collar
-                    float lip_t = 1.0f - std::fabs(rn - 1.06f) / 0.18f;
-                    lip_t = clampf(lip_t, 0.0f, 1.0f);
-                    float fold = 0.5f + 0.5f * std::sin(ang * 18.0f + t * 2.0f);
-                    Color lip_c = lerp_col({0.14f, 0.03f, 0.08f}, {0.48f, 0.11f, 0.16f}, lip_t * (0.55f + 0.45f * fold));
-                    lip_c = lip_c + Color{0.35f, 0.32f, 0.40f} * (lip_t * lip_t * (0.25f + 0.55f * l_flash));
-                    // Internal blast blasts fiery rimlight around the fleshy outer lips!
-                    lip_c = lip_c + Color{1.0f, 0.52f, 0.12f} * (inner_blast * (1.0f - clampf((rn - 0.92f) / 0.32f, 0.0f, 1.0f)) * 1.15f);
-                    cv.blend_px(x, y, lip_c, smoothstep(1.24f, 1.12f, rn) * death_fade);
+                if (rn > 0.90f) {
+                    // Thick muscular scarred lip collar with wet highlight sheen
+                    float lip_t = clampf(1.0f - std::fabs(rn - 1.07f) / 0.19f, 0.0f, 1.0f);
+                    float fold  = 0.5f + 0.5f * std::sin(ang * 16.0f + t * 2.1f);
+                    Color lip_c = lerp_col({0.12f, 0.025f, 0.07f}, {0.48f, 0.10f, 0.16f}, lip_t * (0.55f + 0.45f * fold));
+                    float wet_s = std::pow(lip_t, 3.0f) * (0.35f + 0.65f * clampf(-dy, 0.0f, 1.0f));
+                    lip_c = lip_c + Color{0.62f, 0.56f, 0.68f} * (wet_s * (0.30f + 0.55f * l_flash));
+                    // Scorched rimlight from inside explosion (keeps fleshy lip dark and readable!)
+                    lip_c = lip_c + Color{1.0f, 0.42f, 0.08f} * (inner_blast * (1.0f - clampf((rn - 0.90f) / 0.36f, 0.0f, 1.0f)) * 0.95f);
+                    cv.blend_px(x, y, lip_c, smoothstep(1.26f, 1.12f, rn) * death_fade);
                 } else {
                     // Deep descending ribbed throat / crimson abyssal gullet
-                    float depth = clampf(rn / 0.92f, 0.0f, 1.0f);
-                    float rib = 0.5f + 0.5f * std::sin(ang * 14.0f + depth * 8.0f - t * 4.5f);
-                    Color throat = lerp_col({0.02f, 0.004f, 0.012f}, {0.26f, 0.035f, 0.065f}, depth * depth * (0.55f + 0.45f * rib));
-                    // Fiery abyssal glow deep inside the gullet when roaring!
-                    if (maw_open > 0.05f && depth < 0.55f) {
-                        float g = (1.0f - depth / 0.55f);
-                        throat = throat + Color{0.95f, 0.22f, 0.05f} * (g * g * maw_open * 0.72f);
+                    float depth = clampf(rn / 0.90f, 0.0f, 1.0f);
+                    float rib   = 0.5f + 0.5f * std::sin(ang * 14.0f + depth * 8.5f - t * 5.2f);
+                    Color throat = lerp_col({0.015f, 0.003f, 0.010f}, {0.26f, 0.032f, 0.062f}, depth * depth * (0.52f + 0.48f * rib));
+                    // Hungry ember glow deep in gullet while roaring or sucking bombs in
+                    float pre_glow = std::max(maw_open * 0.68f, bulge * 0.95f);
+                    if (pre_glow > 0.05f && depth < 0.62f) {
+                        float g = 1.0f - depth / 0.62f;
+                        throat = throat + Color{1.0f, 0.24f, 0.04f} * (g * g * pre_glow);
                     }
-                    // INTERNAL RUM-BARREL DETONATION: gullet blazes blinding white-gold from inside out!
+                    // Controlled blazing core strictly deep inside the gullet so backlit fangs pop!
                     if (inner_blast > 0.01f) {
                         float core = 1.0f - depth;
-                        Color blast_c = lerp_col({1.0f, 0.28f, 0.04f}, {1.0f, 0.98f, 0.78f}, clampf(core * 1.45f, 0.0f, 1.0f));
-                        throat = throat + blast_c * (inner_blast * (0.55f + 1.35f * core * core));
+                        float tongues = 0.72f + 0.28f * std::sin(ang * 7.0f + t * 28.0f);
+                        Color blast_c = lerp_col({0.95f, 0.24f, 0.03f}, {1.0f, 0.97f, 0.72f},
+                                                 clampf(core * 1.55f * tongues, 0.0f, 1.0f));
+                        throat = throat + blast_c * (inner_blast * (0.35f + 1.45f * core * core));
                     }
                     cv.blend_px(x, y, throat, death_fade);
                 }
             }
         }
 
-        // 3 Concentric Rings of Curved, Tapered Ivory-to-Crimson Conical Fangs!
-        for (int ring = 0; ring < 3; ++ring) {
-            int teeth  = (ring == 0) ? 18 : (ring == 1 ? 14 : 10);
-            float radf = (ring == 0) ? 0.93f : (ring == 1 ? 0.68f : 0.43f);
-            float tlen = (ring == 0 ? 3.8f : (ring == 1 ? 3.0f : 2.2f)) * sc * (0.90f + 0.22f * maw_open + 0.16f * inner_blast);
-            float twid = (ring == 0 ? 1.25f : (ring == 1 ? 1.00f : 0.78f)) * sc;
-            float spin = t * (ring == 0 ? 0.35f : (ring == 1 ? -0.55f : 0.85f));
-            // Backlight fangs blazing amber/dark silhouette during internal mouth detonation!
-            Color fang_base = lerp_col(lerp_col({0.46f, 0.22f, 0.18f}, {0.72f, 0.62f, 0.48f}, ring == 0 ? 0.55f : 0.35f),
-                                       {0.24f, 0.06f, 0.03f}, inner_blast * 0.72f);
-            Color fang_tip  = lerp_col({0.98f, 0.94f, 0.84f}, {1.0f, 0.84f, 0.35f}, inner_blast * 0.85f);
+        // Vacuum suction wind streaks spiraling hungrily into the gaping maw!
+        if (ks.suction > 0.04f && chomp < 0.4f) {
+            for (int si = 0; si < 10; ++si) {
+                float a0 = float(si) * (2.0f * PI / 10.0f) + t * 3.8f;
+                float prog = std::fmod(t * 2.4f + si * 0.37f, 1.0f);
+                float r_out = lerpf(2.25f, 0.95f, prog);
+                float r_in  = std::max(0.28f, r_out - 0.55f);
+                float x_a = hcx + std::cos(a0) * maw_rx * r_out;
+                float y_a = maw_y + std::sin(a0) * maw_ry * r_out;
+                float x_b = hcx + std::cos(a0 + 0.22f) * maw_rx * r_in;
+                float y_b = maw_y + std::sin(a0 + 0.22f) * maw_ry * r_in;
+                float env = std::sin(prog * PI) * ks.suction * (1.0f - chomp);
+                cv.draw_thick_line(x_a, y_a, x_b, y_b, 0.72f * sc, {0.72f, 0.92f, 1.0f}, env * 0.42f * death_fade, true);
+            }
+        }
+
+        // Glossy wet saliva/slime strands stretching top-to-bottom across the parted jaws!
+        if (ks.drool_amt > 0.04f && maw_ry > 5.0f * sc && inner_blast < 0.25f) {
+            const float strand_u[7] = {-0.72f, -0.46f, -0.22f, 0.04f, 0.28f, 0.52f, 0.74f};
+            for (int si = 0; si < 7; ++si) {
+                float u = strand_u[si];
+                float rim_y = std::sqrt(std::max(0.0f, 1.0f - u * u)) * maw_ry * 0.92f;
+                float sx0 = hcx + u * maw_rx * 0.92f;
+                float sy0 = maw_y - rim_y;
+                float sy1 = maw_y + rim_y;
+                float sway = std::sin(t * 9.5f + si * 1.7f) * (1.2f + ks.lunge * 1.5f) * sc;
+                // Slightly bowed glistening catenary strand
+                Color slime_c = lerp_col({0.68f, 0.88f, 0.84f}, {0.95f, 1.0f, 0.96f}, 0.55f + 0.45f * l_flash);
+                float sa = ks.drool_amt * (0.45f + 0.35f * (1.0f - std::fabs(u))) * (1.0f - inner_blast * 3.0f) * death_fade;
+                if (sa > 0.02f) {
+                    float mid_y = (sy0 + sy1) * 0.5f;
+                    cv.draw_thick_line(sx0, sy0, sx0 + sway * 0.6f, mid_y, 0.68f * sc, slime_c, sa);
+                    cv.draw_thick_line(sx0 + sway * 0.6f, mid_y, sx0, sy1, 0.58f * sc, slime_c, sa * 0.85f);
+                    // Dripping saliva bead gliding along the strand
+                    float bead_f = std::fmod(t * 0.9f + si * 0.29f, 1.0f);
+                    float by_d = lerpf(sy0, sy1, bead_f);
+                    float bx_d = sx0 + sway * 0.6f * std::sin(bead_f * PI);
+                    cv.fill_circle(bx_d, by_d, 0.82f * sc, {0.95f, 1.0f, 0.98f}, sa * 0.90f);
+                }
+            }
+        }
+
+        // 2 Concentric Rings of Thick, Hooked, Backlit Razor-Sharp Ivory Fangs!
+        // (Richer curved wedges rather than thin straight spokes -> iconic predator jaw!)
+        for (int ring = 0; ring < 2; ++ring) {
+            int teeth  = (ring == 0) ? 14 : 10;
+            float radf = (ring == 0) ? 0.94f : 0.64f;
+            float tlen = (ring == 0 ? 5.2f : 3.6f) * sc * (0.86f + 0.24f * maw_open + 0.14f * inner_blast)
+                       * lerpf(1.0f, 0.72f, chomp);
+            float twid = (ring == 0 ? 1.85f : 1.25f) * sc;
+            float spin = t * (ring == 0 ? 0.16f : -0.28f) + (ring == 1 ? 0.22f : 0.0f);
+            // High-contrast silhouette darkening during inner blast so teeth stand out RAZOR sharp!
+            Color fang_dark = lerp_col(ring == 0 ? Color{0.42f, 0.19f, 0.16f} : Color{0.32f, 0.13f, 0.12f},
+                                       {0.09f, 0.02f, 0.015f}, inner_blast * 0.85f);
+            Color fang_edge = lerp_col({0.98f, 0.94f, 0.82f}, {1.0f, 0.68f, 0.22f}, inner_blast * 0.90f);
 
             for (int i = 0; i < teeth; ++i) {
-                float a = 2.0f * PI * float(i) / float(teeth) + spin;
+                float a  = 2.0f * PI * float(i) / float(teeth) + spin;
                 float ca = std::cos(a), sa = std::sin(a);
-                float bx = cx + ca * maw_rx * radf;
+                float bx = hcx + ca * maw_rx * radf;
                 float by = maw_y + sa * maw_ry * radf;
-                // Tangent vector for tooth root width
-                float tx = -sa * twid, ty = ca * twid * 0.82f;
-                // Slightly hooked inward curve toward center of gullet
-                float hook = (ring % 2 == 0 ? 0.16f : -0.16f);
-                float ix = -ca * tlen + (-sa) * tlen * hook;
-                float iy = (-sa * tlen + ca * tlen * hook) * 0.84f;
+                float tx = -sa * twid, ty = ca * twid * 0.78f;
+                float hook = (ring == 0 ? 0.24f : -0.22f);
+                // Curved mid-body & hooked razor tip pointing inward
+                float mx = bx + (-ca * 0.56f + (-sa) * hook * 0.45f) * tlen;
+                float my = by + ((-sa * 0.56f + ca * hook * 0.45f) * tlen) * 0.86f;
+                float ix = bx + (-ca + (-sa) * hook) * tlen;
+                float iy = by + ((-sa + ca * hook) * tlen) * 0.86f;
+
                 std::vector<std::pair<float,float>> fang = {
                     {bx - tx, by - ty},
                     {bx + tx, by + ty},
-                    {bx + ix, by + iy}
+                    {mx + tx * 0.46f, my + ty * 0.46f},
+                    {ix, iy},
+                    {mx - tx * 0.42f, my - ty * 0.42f}
                 };
-                cv.fill_poly(fang, fang_base, death_fade * 0.96f);
-                // Gleaming wet enamel edge down the leading side of each fang
-                cv.draw_thick_line(bx + tx * 0.35f, by + ty * 0.35f, bx + ix, by + iy,
-                                   std::max(0.65f, twid * 0.38f), fang_tip, death_fade * 0.92f);
+                cv.fill_poly(fang, fang_dark, death_fade * 0.98f);
+                // Rim highlight along leading curved enamel edge
+                cv.draw_thick_line(bx + tx * 0.45f, by + ty * 0.45f, mx + tx * 0.42f, my + ty * 0.42f,
+                                   std::max(0.65f, twid * 0.30f), fang_edge, death_fade * 0.92f);
+                cv.draw_thick_line(mx + tx * 0.42f, my + ty * 0.42f, ix, iy,
+                                   std::max(0.55f, twid * 0.24f), fang_edge, death_fade * 0.95f);
             }
         }
     }
 
-    // 3) Armored Scowling Brow Ridges & Furious Abyssal Slit-Pupil Eyes!
-    float eye_y = head_y - 3.5f * sc - roar_amt * 2.5f * sc;
+    // 3) Clean Symmetrical Recessed Orbital Sockets & Terrified Tracking Eyes!
+    //    Drawn AFTER the throat blast (no janky hood polygon -> ZERO dark diamond artifact!)
+    float eye_y = head_y - 4.2f * sc - maw_open * 2.4f * sc - eye_shock * 1.1f * sc;
     for (int s = -1; s <= 1; s += 2) {
-        float ex = cx + s * 8.6f * sc;
-        float erx = 3.8f * sc, ery = (2.1f + 0.5f * roar_amt) * sc;
-        // Deep recessed orbital socket shadow
-        cv.fill_circle(ex, eye_y, erx * 1.25f, {0.03f, 0.01f, 0.03f}, death_fade * 0.92f);
-        // Almond-shaped fiery molten amber eye rendered per-pixel
-        int ex0 = std::max(0, int(ex - erx - 2)), ex1 = std::min(cv.W - 1, int(ex + erx + 2));
-        int ey0 = std::max(0, int(eye_y - ery - 2)), ey1 = std::min(cv.H - 1, int(eye_y + ery + 2));
+        float ex  = hcx + s * (8.6f + bulge * 1.2f) * sc;
+        float erx = (3.9f + eye_shock * 0.95f) * sc;
+        float ery = (2.15f + 0.55f * roar_amt + eye_shock * 1.45f) * sc;
+        // Symmetrical dark recessed brow socket halo so eyes pop even against bright explosions
+        cv.fill_circle(ex, eye_y, std::max(erx, ery) * 1.28f, {0.035f, 0.010f, 0.028f}, death_fade * 0.94f);
+
+        int ex0 = std::max(0, int(ex - erx - 3)), ex1 = std::min(cv.W - 1, int(ex + erx + 3));
+        int ey0 = std::max(0, int(eye_y - ery - 3)), ey1 = std::min(cv.H - 1, int(eye_y + ery + 3));
         for (int y = ey0; y <= ey1; ++y) {
             for (int x = ex0; x <= ex1; ++x) {
                 float lx = (x + 0.5f - ex) / erx;
-                // Angry inward slant toward center bridge
-                float ly = ((y + 0.5f - eye_y) - s * lx * 0.42f * ery) / ery;
-                float d = lx * lx + ly * ly;
+                // Less slant when eyes bulge wide in shock!
+                float slant = lerpf(0.42f, 0.14f, eye_shock);
+                float ly = ((y + 0.5f - eye_y) - s * lx * slant * ery) / ery;
+                float d  = lx * lx + ly * ly;
                 if (d < 1.0f) {
                     float core = 1.0f - std::sqrt(d);
-                    Color iris = lerp_col({0.88f, 0.14f, 0.02f}, {1.0f, 0.88f, 0.25f}, clampf(core * 1.4f + roar_amt * 0.35f, 0.0f, 1.0f));
-                    // Razor-sharp vertical reptilian slit pupil
-                    float slit = std::fabs(lx) / (0.18f + 0.08f * (1.0f - roar_amt));
-                    if (slit < 1.0f && std::fabs(ly) < 0.82f) {
-                        iris = lerp_col({0.02f, 0.0f, 0.0f}, iris, smoothstep(0.65f, 1.0f, slit));
+                    // Eye iris brightens molten red-orange -> panicked pale gold when swallowing bombs!
+                    Color iris = lerp_col({0.88f, 0.12f, 0.02f}, {1.0f, 0.92f, 0.34f},
+                                          clampf(core * 1.35f + eye_shock * 0.45f, 0.0f, 1.0f));
+                    // Dark eyelid shadow strictly along top edge (clean curved arch, zero diamond polygon!)
+                    float lid = smoothstep(-1.05f, -0.45f, ly);
+                    iris = iris * lerpf(0.32f, 1.0f, lid);
+                    // Slit pupil tracks the incoming rum barrel & shrinks to a terrified pinprick!
+                    float px_shift = lx - clampf(ks.target_dx * 0.28f, -0.32f, 0.32f);
+                    float py_shift = ly - clampf(ks.target_dy * 0.22f, -0.24f, 0.24f);
+                    float slit_w = lerpf(0.22f, 0.11f, eye_shock);
+                    float slit_h = lerpf(0.84f, 0.46f, eye_shock);
+                    float slit = std::hypot(px_shift / slit_w, py_shift / slit_h);
+                    if (slit < 1.0f) {
+                        iris = lerp_col({0.015f, 0.005f, 0.005f}, iris, smoothstep(0.62f, 1.0f, slit));
                     }
                     cv.blend_px(x, y, iris, smoothstep(1.0f, 0.78f, d) * death_fade);
                 }
             }
         }
-        // Wet specular catchlight + furious outer glare
-        cv.fill_circle(ex - s * 1.1f * sc, eye_y - 0.65f * sc, 0.65f * sc, {1.0f, 0.98f, 0.90f}, death_fade * 0.95f, true);
-        // Eyes flare shocked bright molten yellow-white when bombed inside its mouth!
-        Color eg_col = lerp_col({1.0f, 0.28f, 0.04f}, {1.0f, 0.94f, 0.55f}, inner_blast * 0.85f);
-        cv.glow_circle(ex, eye_y, (8.5f + 6.5f * maw_open + 8.0f * inner_blast) * sc, eg_col,
-                       (0.48f + 0.55f * maw_open + 0.85f * inner_blast) * death_fade);
-        // Organic sculpted chitinous orbital hood (natural predatory recess, not cartoon lines)
-        std::vector<std::pair<float,float>> hood = {
-            {ex - s * 4.6f * sc, eye_y - 0.2f * sc},
-            {ex - s * 2.0f * sc, eye_y - 1.9f * sc},
-            {ex + s * 1.6f * sc, eye_y - 2.9f * sc},
-            {ex + s * 4.6f * sc, eye_y - 2.0f * sc},
-            {ex + s * 3.8f * sc, eye_y - 4.4f * sc},
-            {ex - s * 0.6f * sc, eye_y - 4.2f * sc},
-            {ex - s * 4.2f * sc, eye_y - 2.2f * sc},
-        };
-        cv.fill_poly(hood, {0.11f, 0.032f, 0.095f}, death_fade * 0.94f);
-        cv.draw_thick_line(ex - s * 3.6f * sc, eye_y - 2.2f * sc, ex + s * 3.2f * sc, eye_y - 4.0f * sc,
-                           0.95f * sc, {0.46f, 0.18f, 0.28f}, death_fade * 0.72f);
+        // Wet catchlight + crisp balanced outer glare (toned down so pupils never wash out!)
+        cv.fill_circle(ex - s * 1.0f * sc, eye_y - 0.55f * sc, 0.58f * sc, {1.0f, 0.98f, 0.92f}, death_fade * 0.95f, true);
+        Color eg_col = lerp_col({1.0f, 0.26f, 0.04f}, {1.0f, 0.88f, 0.42f}, std::max(inner_blast, eye_shock) * 0.65f);
+        cv.glow_circle(ex, eye_y, (6.5f + 4.0f * maw_open + 3.5f * eye_shock) * sc, eg_col,
+                       (0.32f + 0.32f * maw_open + 0.28f * eye_shock) * death_fade);
+        // Clean curved chitinous brow line arching symmetrically above each eye socket
+        float bx0 = ex - s * 4.2f * sc, by0 = eye_y - (1.2f + eye_shock * 0.9f) * sc;
+        float bx1 = ex + s * 3.8f * sc, by1 = eye_y - (2.8f + eye_shock * 0.8f) * sc;
+        cv.draw_thick_line(bx0, by0, bx1, by1, 1.15f * sc, {0.10f, 0.025f, 0.08f}, death_fade * 0.96f);
+        cv.draw_thick_line(bx0, by0 - 0.7f * sc, bx1, by1 - 0.7f * sc, 0.75f * sc,
+                           lerp_col({0.46f, 0.18f, 0.28f}, {1.0f, 0.45f, 0.14f}, inner_blast * 0.7f), death_fade * 0.80f);
     }
 }
 
 // Draw Foreground Hero Parallax Tentacles (in FRONT of the Black Pearl for huge depth & scale!)
+// Left foreground arm whips inward toward the mouth when snatching barrels!
 static void draw_kraken_front(Canvas& cv, float cx, float cy, float sc, float t,
                               float roar_amt, float rise, float death_fade,
-                              float l_flash, float blast_flinch) {
+                              float l_flash, float blast_flinch, float snatch_amt = 0.0f) {
     if (death_fade <= 0.01f) return;
-    // 3 colossal foreground grasping arms: left arm lunging toward the Black Pearl's masts,
-    // plus two massive right/lower tentacles framing the screen edge!
     const KrakenTentacle fg_tents[3] = {
-        {-74, 34, 62, -0.18f, 0.6f, 3.0f, 6.2f,  1.0f, 1.05f},
-        { 58, 36, 70,  0.14f, 2.4f, 3.4f, 6.8f, -1.0f, 1.08f},
+        {-74 + snatch_amt * 14.0f, 34, 62, -0.18f + snatch_amt * 0.34f, 0.6f, 3.0f, 6.2f,  1.0f, 1.05f},
+        { 58 - snatch_amt *  8.0f, 36, 70,  0.14f - snatch_amt * 0.22f, 2.4f, 3.4f, 6.8f, -1.0f, 1.08f},
         { 86, 38, 56,  0.34f, 4.1f, 3.1f, 5.5f, -1.0f, 1.02f},
     };
     for (int k = 0; k < 3; ++k) {
@@ -2531,7 +2665,7 @@ int main(int argc, char** argv) {
     };
     std::vector<float> sword_times = {44.20f, 45.10f, 45.65f, 46.80f, 47.35f, 48.60f};
     std::vector<bool> sword_fired(sword_times.size(), false);
-    bool kraken_fire1 = false, kraken_fire2 = false, kraken_blast1 = false, kraken_blast2 = false, kraken_splash = false;
+    bool kraken_fire1 = false, kraken_fire2 = false, kraken_chomp1 = false, kraken_chomp2 = false, kraken_blast1 = false, kraken_blast2 = false, kraken_splash = false;
 
     std::string out_buf;
     out_buf.reserve(4 * 1024 * 1024);
@@ -3354,27 +3488,59 @@ int main(int argc, char** argv) {
             }
 
             float emerge = smoothstep(51.6f, 53.8f, t);
-            // Kraken gapes wide open from 61.3s to 62.8s right as the Pearl lines up the mouth-shot!
-            float jaw_open_boost = smoothstep(61.15f, 61.85f, t) * (1.0f - smoothstep(63.35f, 64.45f, t));
-            float maw_open = std::max(roar, jaw_open_boost);
-            float blast_flinch = smoothstep(62.48f, 62.74f, t) * (1.0f - smoothstep(62.95f, 64.10f, t));
-            // Internal detonation brightness blasting out from inside the Kraken's gullet!
+
+            // Visceral bomb-eating beat timeline locked to gen_audio.py (62.50s & 62.72s cannon SFX, 63.30s splash):
+            const float fire_t1  = 61.26f, catch_t1 = 61.88f; // Barrel #1 launched & SNATCHED mid-air!
+            const float fire_t2  = 61.72f, catch_t2 = 62.22f; // Barrel #2 launched & GULPED straight in!
+            const float hit_t1   = 62.50f, hit_t2   = 62.72f; // Internal gullet detonations #1 & #2!
+
+            // Hungry gape -> violent bite #1 -> snap back open -> bite #2 -> choking bulge -> blast recoil!
+            float gape_pre  = smoothstep(61.05f, 61.55f, t) * (1.0f - smoothstep(63.45f, 64.45f, t));
+            float chomp1    = smoothstep(catch_t1 - 0.05f, catch_t1 + 0.03f, t)
+                            * (1.0f - smoothstep(catch_t1 + 0.11f, catch_t1 + 0.22f, t));
+            float chomp2    = smoothstep(catch_t2 - 0.05f, catch_t2 + 0.03f, t)
+                            * (1.0f - smoothstep(hit_t1 - 0.02f, hit_t1 + 0.06f, t));
+            float chomp_amt = clampf(std::max(chomp1, chomp2), 0.0f, 1.0f);
+            float jaw_open_boost = gape_pre * (1.0f - chomp_amt * 0.90f);
+
+            // Forward snapping lunge toward the Pearl to grab both bombs right out of the air!
+            float lunge_amt = clampf(
+                std::exp(-std::pow((t - catch_t1) / 0.16f, 2.0f)) * 0.95f +
+                std::exp(-std::pow((t - catch_t2) / 0.14f, 2.0f)) * 1.00f, 0.0f, 1.0f);
+
+            // Swallowed rum-barrel bulge slides visibly DOWN the throat with choking tremor & X-ray glow!
+            float bulge_amt = smoothstep(catch_t1 + 0.04f, catch_t2 + 0.08f, t)
+                            * (1.0f - smoothstep(hit_t2 + 0.10f, hit_t2 + 0.55f, t));
+            float bulge_pos = clampf((t - (catch_t1 + 0.04f)) / (hit_t1 - (catch_t1 + 0.04f)), 0.0f, 1.0f);
+            float choke_tremor = smoothstep(catch_t2 - 0.02f, hit_t1 - 0.03f, t)
+                               * (1.0f - smoothstep(hit_t2 + 0.20f, hit_t2 + 0.70f, t));
+            float eye_shock = smoothstep(catch_t2 + 0.02f, catch_t2 + 0.12f, t)
+                            * (1.0f - smoothstep(hit_t2 + 0.45f, hit_t2 + 1.15f, t));
+            float drool_amt = smoothstep(61.10f, 61.55f, t) * (1.0f - smoothstep(hit_t1 - 0.04f, hit_t1 + 0.08f, t));
+            float suction   = smoothstep(61.12f, 61.55f, t) * (1.0f - smoothstep(catch_t2 - 0.02f, catch_t2 + 0.08f, t));
+            float snatch_amt = smoothstep(61.55f, 61.95f, t) * (1.0f - smoothstep(hit_t1 - 0.04f, hit_t1 + 0.16f, t));
+
+            float maw_open     = std::max(roar, jaw_open_boost);
+            float blast_flinch = smoothstep(62.48f, 62.74f, t) * (1.0f - smoothstep(63.00f, 64.15f, t));
+
             float inner_blast = 0.0f;
-            if (t >= 62.50f && t < 64.30f) {
-                float b1 = std::exp(-(t - 62.50f) * 3.4f);
-                float b2 = (t >= 62.72f) ? std::exp(-(t - 62.72f) * 2.5f) * 1.15f : 0.0f;
+            float gill_vent   = 0.0f;
+            if (t >= hit_t1 && t < 64.25f) {
+                float b1 = std::exp(-(t - hit_t1) * 3.8f);
+                float b2 = (t >= hit_t2) ? std::exp(-(t - hit_t2) * 2.6f) * 1.18f : 0.0f;
                 inner_blast = clampf(std::max(b1, b2), 0.0f, 1.25f);
+                gill_vent   = clampf(std::exp(-(t - hit_t1) * 3.2f) * 0.90f +
+                                     ((t >= hit_t2) ? std::exp(-(t - hit_t2) * 2.4f) * 1.15f : 0.0f), 0.0f, 1.2f);
             }
-            // Exact world-space mouth coordinates matching draw_kraken_back()!
+
+            // World-space mouth coordinates matching draw_kraken_back()!
             const float k_sc = 1.08f * sc;
             const float k_cy = H * 0.50f + shy;
             const float k_body_rise = (1.0f - emerge) * 34.0f * k_sc + (1.0f - death_fade) * 32.0f * k_sc + blast_flinch * 9.0f * k_sc;
-            const float maw_x = vcx;
-            const float maw_y = k_cy + (11.5f - maw_open * 10.5f) * k_sc + k_body_rise;
+            const float maw_x = vcx - lunge_amt * 6.5f * k_sc;
+            const float maw_y = k_cy + (11.5f - maw_open * 9.2f + chomp_amt * 2.2f) * k_sc + lunge_amt * 2.4f * k_sc + k_body_rise;
 
-            // Spawn depth-assigned tentacle breach spray:
-            // - Background tentacles (indices 1,2,3,5) -> plane 0 (behind ship & front tentacles!)
-            // - Foreground tentacles (indices 0,4,6)   -> plane 2 at bottom rim entry (behind foreground rim wave!)
+            // Spawn depth-assigned tentacle breach spray
             if (death_fade > 0.15f && emerge > 0.05f) {
                 const float breach_x[7] = {-74.0f, -64.0f, -42.0f, 43.0f, 58.0f, 65.0f, 86.0f};
                 const float breach_y[7] = { 41.0f,  24.0f,  22.0f, 22.0f, 41.0f, 24.0f, 42.0f};
@@ -3393,7 +3559,30 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Precompute Black Pearl position so cannon launch & flying bombs lock onto both Pearl & Kraken mouth!
+            // Suction mist droplets spiraling hungrily into the gaping throat before the chomp!
+            if (suction > 0.12f && rng.frand() < suction * 0.95f) {
+                float sa = rng.range(0.0f, 2.0f * PI);
+                float sr = rng.range(24.0f, 44.0f) * sc;
+                float sx = maw_x + std::cos(sa) * sr;
+                float sy = maw_y + std::sin(sa) * sr * 0.72f;
+                ps.spawn(sx, sy, (maw_x - sx) * 3.8f, (maw_y - sy) * 3.8f,
+                         rng.range(0.18f, 0.30f), rng.range(0.65f, 1.25f),
+                         {0.78f, 0.95f, 1.0f}, true, 0.0f, 0.2f, 0.035f, -1.0f, 2);
+            }
+
+            // Smoke & fiery sparks leaking out between clenched fangs during pre-blast choke!
+            if (choke_tremor > 0.15f && rng.frand() < choke_tremor * 0.95f) {
+                float sx = maw_x + rng.range(-10.0f, 10.0f) * sc;
+                float sy = maw_y + rng.range(-2.0f, 2.0f) * sc;
+                bool is_spark = (rng.frand() < 0.45f);
+                ps.spawn(sx, sy, rng.range(-28.0f, 28.0f) * sc, rng.range(-18.0f, 8.0f) * sc,
+                         is_spark ? rng.range(0.18f, 0.32f) : rng.range(0.35f, 0.65f),
+                         is_spark ? rng.range(0.8f, 1.4f) : rng.range(1.8f, 3.2f),
+                         is_spark ? Color{1.0f, 0.78f, 0.22f} : Color{0.42f, 0.34f, 0.32f},
+                         is_spark, is_spark ? 45.0f : -18.0f, 1.4f, is_spark ? 0.025f : 0.0f, -1.0f, 2);
+            }
+
+            // Precompute Black Pearl position
             float orbit = (t - 51.5f) * 0.32f;
             float m_sc = 0.92f * sc;
             float ship_base_x = W * (0.22f + 0.05f * std::cos(orbit));
@@ -3407,44 +3596,99 @@ int main(int argc, char** argv) {
             float gun_x = ship_x + std::cos(act5_pearl.pitch) * 19.0f * m_sc;
             float gun_y = ship_y + std::sin(act5_pearl.pitch) * 19.0f * m_sc - 5.2f * m_sc;
 
-            // Launch triggers synced to hit the Kraken's gaping maw right on the 62.50s & 62.72s cannon SFX!
-            const float fire_t1 = 61.78f, hit_t1 = 62.50f;
-            const float fire_t2 = 62.02f, hit_t2 = 62.72f;
+            // Compute active eye tracking target (barrel in flight -> ship bow otherwise)
+            float look_x = gun_x, look_y = gun_y;
+            if (t >= fire_t2 && t < catch_t2) {
+                float u2 = clampf((t - fire_t2) / (catch_t2 - fire_t2), 0.0f, 1.0f);
+                look_x = lerpf(gun_x, maw_x, u2);
+                look_y = lerpf(gun_y, maw_y, u2) - 4.0f * u2 * (1.0f - u2) * 24.0f * sc;
+            } else if (t >= fire_t1 && t < catch_t1) {
+                float u1 = clampf((t - fire_t1) / (catch_t1 - fire_t1), 0.0f, 1.0f);
+                look_x = lerpf(gun_x, maw_x, u1);
+                look_y = lerpf(gun_y, maw_y, u1) - 4.0f * u1 * (1.0f - u1) * 19.0f * sc;
+            }
+            float tdx = look_x - maw_x, tdy = look_y - (k_cy - 6.0f * k_sc);
+            float tdl = std::max(1.0f, std::hypot(tdx, tdy));
+
+            // Launch & chomp particle bursts!
             if (t >= fire_t1 && !kraken_fire1) {
-                kraken_fire1 = true; shake = std::max(shake, 2.2f);
+                kraken_fire1 = true; shake = std::max(shake, 2.4f);
                 act5_pearl.kick(-8.5f, 2.0f * sc, -0.30f);
-                ps.explode(gun_x, gun_y, 32, 34.0f, {1.0f, 0.94f, 0.45f}, {1.0f, 0.32f, 0.05f}, 10.0f, 2);
+                ps.explode(gun_x, gun_y, 34, 36.0f, {1.0f, 0.94f, 0.45f}, {1.0f, 0.32f, 0.05f}, 10.0f, 2);
                 for (int si = 0; si < 14; ++si) {
                     ps.spawn(gun_x, gun_y, rng.range(10.0f, 36.0f), rng.range(-18.0f, 4.0f),
                              rng.range(0.55f, 1.15f), rng.range(2.0f, 3.8f), {0.62f, 0.58f, 0.54f}, false, -5.0f, 1.8f, 0.0f, -1.0f, 2);
                 }
             }
             if (t >= fire_t2 && !kraken_fire2) {
-                kraken_fire2 = true; shake = std::max(shake, 2.5f);
-                act5_pearl.kick(-9.0f, 2.2f * sc, -0.32f);
-                ps.explode(gun_x, gun_y, 34, 38.0f, {1.0f, 0.96f, 0.55f}, {1.0f, 0.38f, 0.06f}, 10.0f, 2);
+                kraken_fire2 = true; shake = std::max(shake, 2.7f);
+                act5_pearl.kick(-9.5f, 2.3f * sc, -0.34f);
+                ps.explode(gun_x, gun_y, 36, 40.0f, {1.0f, 0.96f, 0.55f}, {1.0f, 0.38f, 0.06f}, 10.0f, 2);
             }
-            if (t >= hit_t1 && !kraken_blast1) {
-                kraken_blast1 = true; shake = 6.2f; flash_white = 0.42f;
-                // Detonate INSIDE the Kraken's gaping maw — sparks, rum flames & splinters erupt out of its mouth!
-                ps.explode(maw_x, maw_y, 165, 82.0f * sc, {1.0f, 0.98f, 0.68f}, {1.0f, 0.24f, 0.04f}, 20.0f, 2);
-                for (int k = 0; k < 28; ++k) {
-                    float ang = rng.range(0.0f, 2.0f * PI);
-                    float sp = rng.range(28.0f, 72.0f) * sc;
-                    ps.spawn(maw_x, maw_y, std::cos(ang) * sp, std::sin(ang) * sp,
-                             rng.range(0.45f, 1.05f), rng.range(1.2f, 2.6f),
-                             lerp_col({0.36f, 0.20f, 0.09f}, {0.95f, 0.88f, 0.72f}, rng.frand() * 0.5f),
-                             false, 78.0f * (sc * 0.52f), 0.8f, 0.024f, -1.0f, 2);
+            // CHOMP #1: jaws violently snap shut -> spray wet drool, oak chips & sparks sideways out the fangs!
+            if (t >= catch_t1 && !kraken_chomp1) {
+                kraken_chomp1 = true; shake = std::max(shake, 3.8f);
+                for (int k = 0; k < 42; ++k) {
+                    float dir = (k % 2 == 0 ? -1.0f : 1.0f);
+                    bool drool = (k < 24);
+                    ps.spawn(maw_x + dir * rng.range(6.0f, 13.0f) * sc, maw_y + rng.range(-2.5f, 2.5f) * sc,
+                             dir * rng.range(32.0f, 88.0f) * sc, rng.range(-28.0f, 14.0f) * sc,
+                             drool ? rng.range(0.28f, 0.58f) : rng.range(0.22f, 0.45f),
+                             drool ? rng.range(0.85f, 1.75f) : rng.range(0.8f, 1.5f),
+                             drool ? Color{0.82f, 0.96f, 0.92f} : Color{1.0f, 0.78f, 0.25f},
+                             !drool, 125.0f * (sc * 0.52f), 0.75f, 0.028f, -1.0f, 2);
                 }
             }
+            // CHOMP #2: second barrel crunched & gulped straight down!
+            if (t >= catch_t2 && !kraken_chomp2) {
+                kraken_chomp2 = true; shake = std::max(shake, 4.4f);
+                for (int k = 0; k < 48; ++k) {
+                    float dir = (k % 2 == 0 ? -1.0f : 1.0f);
+                    bool wood = (k >= 22 && k < 32);
+                    Color pc = wood ? Color{0.44f, 0.24f, 0.10f}
+                             : (k < 22 ? Color{0.84f, 0.96f, 0.94f} : Color{1.0f, 0.86f, 0.30f});
+                    ps.spawn(maw_x + dir * rng.range(6.0f, 13.0f) * sc, maw_y + rng.range(-2.5f, 2.5f) * sc,
+                             dir * rng.range(38.0f, 96.0f) * sc, rng.range(-34.0f, 16.0f) * sc,
+                             rng.range(0.26f, 0.62f), rng.range(0.9f, 1.9f),
+                             pc, k >= 32, 120.0f * (sc * 0.52f), 0.70f, 0.026f, -1.0f, 2);
+                }
+            }
+            // INTERNAL DETONATION #1 (62.50s): directional flame jets + splintered oak barrel staves + sparks!
+            if (t >= hit_t1 && !kraken_blast1) {
+                kraken_blast1 = true; shake = 6.5f; flash_white = 0.28f;
+                for (int k = 0; k < 120; ++k) {
+                    float ang = rng.range(0.0f, 2.0f * PI);
+                    float sp = rng.range(32.0f, 96.0f) * sc;
+                    Color fc = lerp_col({1.0f, 0.96f, 0.58f}, {1.0f, 0.26f, 0.04f}, rng.frand());
+                    ps.spawn(maw_x, maw_y, std::cos(ang) * sp, std::sin(ang) * sp * 0.82f,
+                             rng.range(0.32f, 0.78f), rng.range(0.9f, 2.1f), fc, true, 26.0f, 1.25f, 0.025f, -1.0f, 2);
+                }
+                // Flying shattered oak barrel staves & dark iron hoop shards!
+                for (int k = 0; k < 34; ++k) {
+                    float ang = rng.range(0.0f, 2.0f * PI);
+                    float sp = rng.range(38.0f, 92.0f) * sc;
+                    bool iron = (k % 3 == 0);
+                    ps.spawn(maw_x, maw_y, std::cos(ang) * sp, std::sin(ang) * sp - 14.0f,
+                             rng.range(0.55f, 1.20f), rng.range(1.2f, 2.4f),
+                             iron ? Color{0.18f, 0.19f, 0.22f} : Color{0.48f, 0.26f, 0.10f},
+                             false, 95.0f * (sc * 0.52f), 0.55f, 0.028f, -1.0f, 2);
+                }
+            }
+            // INTERNAL DETONATION #2 (62.72s): gill blowout plumes + billowing dark scorched smoke!
             if (t >= hit_t2 && !kraken_blast2) {
-                kraken_blast2 = true; shake = 7.0f; flash_white = 0.48f;
-                ps.explode(maw_x, maw_y - 1.5f * sc, 175, 92.0f * sc, {1.0f, 1.0f, 0.88f}, {1.0f, 0.40f, 0.06f}, 22.0f, 2);
-                for (int k = 0; k < 22; ++k) {
-                    ps.spawn(maw_x + rng.range(-5.0f, 5.0f) * sc, maw_y + rng.range(-4.0f, 4.0f) * sc,
-                             rng.range(-26.0f, 26.0f) * sc, rng.range(-38.0f, -8.0f) * sc,
-                             rng.range(0.75f, 1.55f), rng.range(2.6f, 5.2f),
-                             lerp_col({0.18f, 0.14f, 0.14f}, {0.42f, 0.28f, 0.18f}, rng.frand()),
+                kraken_blast2 = true; shake = 7.4f; flash_white = 0.34f;
+                for (int k = 0; k < 130; ++k) {
+                    float ang = rng.range(0.0f, 2.0f * PI);
+                    float sp = rng.range(38.0f, 108.0f) * sc;
+                    Color fc = lerp_col({1.0f, 0.98f, 0.72f}, {1.0f, 0.32f, 0.05f}, rng.frand());
+                    ps.spawn(maw_x, maw_y - 1.5f * sc, std::cos(ang) * sp, std::sin(ang) * sp * 0.80f,
+                             rng.range(0.36f, 0.85f), rng.range(1.0f, 2.3f), fc, true, 24.0f, 1.3f, 0.026f, -1.0f, 2);
+                }
+                for (int k = 0; k < 28; ++k) {
+                    ps.spawn(maw_x + rng.range(-6.0f, 6.0f) * sc, maw_y + rng.range(-4.0f, 4.0f) * sc,
+                             rng.range(-36.0f, 36.0f) * sc, rng.range(-42.0f, -10.0f) * sc,
+                             rng.range(0.80f, 1.65f), rng.range(2.6f, 5.0f),
+                             lerp_col({0.14f, 0.11f, 0.11f}, {0.38f, 0.24f, 0.16f}, rng.frand()),
                              false, -14.0f, 2.2f, 0.0f, -1.0f, 2);
                 }
             }
@@ -3453,73 +3697,95 @@ int main(int argc, char** argv) {
                 ps.hydro_splash(W * 0.52f, H * 0.65f, 195, 94.0f * sc, sc, {0.72f, 0.94f, 0.99f}, -20.0f, 0);
             }
 
-            // LAYER 1: Kraken Background Tentacles + Armored Mantle + Internal-Blast-Illuminated Funnel Maw!
-            draw_kraken_back(cv, vcx, k_cy, k_sc, t, roar, emerge, death_fade, l_flash, blast_flinch, inner_blast, jaw_open_boost);
-            draw_ps_plane(0); // background breach spray & death geyser sit behind the Black Pearl!
+            KrakenState ks;
+            ks.roar_amt       = roar;
+            ks.rise           = emerge;
+            ks.death_fade     = death_fade;
+            ks.l_flash        = l_flash;
+            ks.blast_flinch   = blast_flinch;
+            ks.inner_blast    = inner_blast;
+            ks.jaw_open_boost = jaw_open_boost;
+            ks.chomp          = chomp_amt;
+            ks.bulge          = bulge_amt;
+            ks.bulge_pos      = bulge_pos;
+            ks.lunge          = lunge_amt;
+            ks.eye_shock      = eye_shock;
+            ks.choke_tremor   = choke_tremor;
+            ks.gill_vent      = gill_vent;
+            ks.drool_amt      = drool_amt;
+            ks.suction        = suction;
+            ks.target_dx      = tdx / tdl;
+            ks.target_dy      = tdy / tdl;
 
-            // LAYER 2: Black Pearl desperately riding turbulent maelstrom swells + bow-slam spray!
+            // LAYER 1: Kraken Background Tentacles + Mantle (bulge/X-ray/gills) + Maw (drool/suction/fangs) + Eyes!
+            draw_kraken_back(cv, vcx, k_cy, k_sc, t, ks);
+            draw_ps_plane(0);
+
+            // LAYER 2: Black Pearl desperately riding maelstrom swells
             draw_galleon(cv, ship_x, ship_y, m_sc, act5_pearl.pitch, 1.0f, SHIP_PEARL, t, l_flash);
             ps.emit_hull_hydrodynamics(ship_x, ship_y, act5_pearl.pitch, act5_pearl.vy, act5_pearl.vpitch,
                                        1.0f, m_sc, sc, mael_bow_wy, 1.0f, -28.0f, {0.78f, 0.93f, 0.99f}, 1);
-            draw_ps_plane(1); // ship bow-slam spray renders in front of ship, BEHIND foreground tentacles!
+            draw_ps_plane(1);
 
-            // LAYER 3: Colossal Foreground Parallax Tentacles towering in front of the ship & frame!
-            draw_kraken_front(cv, vcx, k_cy, k_sc, t, roar, emerge, death_fade, l_flash, blast_flinch);
+            // LAYER 3: Colossal Foreground Parallax Tentacles whipping inward on snatch!
+            draw_kraken_front(cv, vcx, k_cy, k_sc, t, roar, emerge, death_fade, l_flash, blast_flinch, snatch_amt);
 
-            // LAYER 3.5: Flying Flaming Rum-Barrels arcing straight from the Black Pearl's bow INTO THE KRAKEN'S MOUTH!
+            // LAYER 3.5: Heavy Tumbling Gunpowder Rum-Barrels arcing straight INTO THE KRAKEN'S WAITING FANGS!
             auto draw_rum_bomb = [&](float t_fire, float t_hit, float arc_h, float spin_dir) {
                 if (t < t_fire || t >= t_hit) return;
                 float u = clampf((t - t_fire) / (t_hit - t_fire), 0.0f, 1.0f);
-                // Smooth bow gun muzzle flash
                 if (t - t_fire < 0.16f) {
                     float mf = 1.0f - (t - t_fire) / 0.16f;
-                    cv.glow_circle(gun_x, gun_y, 13.5f * sc * mf, {1.0f, 0.88f, 0.35f}, 1.25f * mf);
+                    cv.glow_circle(gun_x, gun_y, 14.0f * sc * mf, {1.0f, 0.88f, 0.35f}, 1.25f * mf);
                 }
-                // Parabolic trajectory plunging directly into center of the Kraken's gaping maw!
                 float bx = lerpf(gun_x, maw_x, u);
                 float by = lerpf(gun_y, maw_y, u) - 4.0f * u * (1.0f - u) * arc_h * sc;
-                // Shrink slightly over the last 20% as the bomb plunges deep down the throat!
-                float depth_sc = (u > 0.78f) ? lerpf(1.0f, 0.42f, (u - 0.78f) / 0.22f) : 1.0f;
-                float fade_in_maw = (u > 0.88f) ? lerpf(1.0f, 0.45f, (u - 0.88f) / 0.12f) : 1.0f;
-                float rad = 3.1f * sc * depth_sc;
-                float ang = (t - t_fire) * 14.0f * spin_dir;
+                // Slightly larger & heavier barrels that shrink cleanly only as they plunge past the fangs
+                float depth_sc = (u > 0.80f) ? lerpf(1.0f, 0.50f, (u - 0.80f) / 0.20f) : 1.0f;
+                float fade_maw = (u > 0.90f) ? lerpf(1.0f, 0.55f, (u - 0.90f) / 0.10f) : 1.0f;
+                float rad = 4.1f * sc * depth_sc;
+                float ang = (t - t_fire) * 13.5f * spin_dir;
                 float ca = std::cos(ang), sa = std::sin(ang);
 
-                // Blazing fuse smoke & ember comet tail tracing the arc into its mouth!
-                for (int tr = 1; tr <= 6; ++tr) {
-                    float tu = std::max(0.0f, u - tr * 0.032f);
+                // Thick fiery smoke & ember comet tail tracing the barrel's arc straight down the gullet
+                for (int tr = 1; tr <= 8; ++tr) {
+                    float tu = std::max(0.0f, u - tr * 0.028f);
                     float tx = lerpf(gun_x, maw_x, tu);
                     float ty = lerpf(gun_y, maw_y, tu) - 4.0f * tu * (1.0f - tu) * arc_h * sc;
-                    float tf = 1.0f - float(tr) / 7.0f;
-                    cv.glow_circle(tx, ty, rad * (1.4f + (1.0f - tf) * 0.8f),
-                                   lerp_col({1.0f, 0.28f, 0.04f}, {1.0f, 0.88f, 0.32f}, tf), tf * 0.55f);
+                    float tf = 1.0f - float(tr) / 9.0f;
+                    cv.glow_circle(tx, ty, rad * (1.25f + (1.0f - tf) * 0.85f),
+                                   lerp_col({1.0f, 0.26f, 0.04f}, {1.0f, 0.88f, 0.32f}, tf), tf * 0.62f);
                 }
-                // Tumbling oak gunpowder rum-barrel with iron hoops & white-hot fuse!
-                std::vector<std::pair<float,float>> keg;
-                const float hw = rad * 1.12f, hh = rad * 0.86f;
+                const float hw = rad * 1.18f, hh = rad * 0.90f;
                 auto kp = [&](float lx, float ly) -> std::pair<float,float> {
                     return {bx + lx * ca - ly * sa, by + lx * sa + ly * ca};
                 };
-                keg = {kp(-hw, -hh), kp(hw, -hh), kp(hw, hh), kp(-hw, hh)};
-                cv.fill_poly(keg, {0.36f, 0.18f, 0.07f}, fade_in_maw);
-                // Iron hoops wrapping the rum keg
-                auto h1a = kp(-hw * 0.52f, -hh), h1b = kp(-hw * 0.52f, hh);
-                auto h2a = kp( hw * 0.52f, -hh), h2b = kp( hw * 0.52f, hh);
-                cv.draw_thick_line(h1a.first, h1a.second, h1b.first, h1b.second, 0.85f * sc * depth_sc, {0.16f, 0.17f, 0.20f}, fade_in_maw);
-                cv.draw_thick_line(h2a.first, h2a.second, h2b.first, h2b.second, 0.85f * sc * depth_sc, {0.16f, 0.17f, 0.20f}, fade_in_maw);
-                // White-hot sputtering fuse spark!
-                auto fu = kp(0.0f, -hh * 1.38f);
-                cv.glow_circle(fu.first, fu.second, 5.8f * sc * depth_sc, {1.0f, 0.72f, 0.18f}, 1.25f * fade_in_maw);
-                cv.fill_circle(fu.first, fu.second, 1.35f * sc * depth_sc, {1.0f, 1.0f, 0.85f}, fade_in_maw, true);
-                if (rng.frand() < 0.85f) {
-                    ps.spawn(fu.first, fu.second, rng.range(-14.0f, 6.0f), rng.range(-14.0f, 8.0f),
-                             rng.range(0.18f, 0.36f), rng.range(0.75f, 1.45f), {1.0f, 0.80f, 0.25f}, true, 12.0f, 0.8f, 0.015f, -1.0f, 2);
+                // Dark rim outline + curved oak stave body + lit upper wood highlight
+                std::vector<std::pair<float,float>> keg_out = {kp(-hw*1.08f, -hh*1.08f), kp(hw*1.08f, -hh*1.08f), kp(hw*1.08f, hh*1.08f), kp(-hw*1.08f, hh*1.08f)};
+                std::vector<std::pair<float,float>> keg_lo  = {kp(-hw, -hh), kp(hw, -hh), kp(hw, hh), kp(-hw, hh)};
+                std::vector<std::pair<float,float>> keg_hi  = {kp(-hw, -hh), kp(hw, -hh), kp(hw, -hh*0.05f), kp(-hw, -hh*0.05f)};
+                cv.fill_poly(keg_out, {0.06f, 0.02f, 0.01f}, fade_maw * 0.85f);
+                cv.fill_poly(keg_lo,  {0.34f, 0.16f, 0.06f}, fade_maw);
+                cv.fill_poly(keg_hi,  {0.58f, 0.30f, 0.11f}, fade_maw);
+                // Twin iron hoops
+                for (float hx_f : {-0.54f, 0.54f}) {
+                    auto ha = kp(hx_f * hw, -hh), hb = kp(hx_f * hw, hh);
+                    cv.draw_thick_line(ha.first, ha.second, hb.first, hb.second, 0.95f * sc * depth_sc, {0.14f, 0.15f, 0.19f}, fade_maw);
+                }
+                // Blazing rope fuse spark!
+                auto fu = kp(0.0f, -hh * 1.48f);
+                cv.draw_thick_line(bx, by - hh * 0.2f * ca, fu.first, fu.second, 0.7f * sc * depth_sc, {0.82f, 0.62f, 0.36f}, fade_maw);
+                cv.glow_circle(fu.first, fu.second, 6.8f * sc * depth_sc, {1.0f, 0.72f, 0.18f}, 1.35f * fade_maw);
+                cv.fill_circle(fu.first, fu.second, 1.55f * sc * depth_sc, {1.0f, 1.0f, 0.86f}, fade_maw, true);
+                if (rng.frand() < 0.92f) {
+                    ps.spawn(fu.first, fu.second, rng.range(-18.0f, 8.0f), rng.range(-16.0f, 10.0f),
+                             rng.range(0.18f, 0.36f), rng.range(0.8f, 1.55f), {1.0f, 0.82f, 0.28f}, true, 16.0f, 0.8f, 0.016f, -1.0f, 2);
                 }
             };
-            draw_rum_bomb(fire_t1, hit_t1, 18.0f,  1.0f);
-            draw_rum_bomb(fire_t2, hit_t2, 23.0f, -1.15f);
+            draw_rum_bomb(fire_t1, catch_t1, 19.0f,  1.0f);
+            draw_rum_bomb(fire_t2, catch_t2, 25.0f, -1.20f);
 
-            draw_ps_plane(2); // explosions, sparks & foreground tentacle base spray behind bottom rim swell!
+            draw_ps_plane(2);
 
             // LAYER 4: Crashing Foreground Maelstrom Rim Swell framing the bottom edge of the vortex!
             {
@@ -3560,27 +3826,27 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Massive orange-gold fireball & shockwave erupting directly OUT OF THE KRAKEN'S MOUTH (62.50 - 64.35s)!
+            // Controlled directional blast rim & sonic shock rings (preserves razor-sharp fangs, lips & shocked eyes!)
             if (t >= 62.50f && t < 64.35f) {
                 float bf = (t - 62.50f) / 1.85f;
-                float br = (7.5f + bf * 48.0f) * sc;
+                float br = (8.0f + bf * 52.0f) * sc;
                 float bi = (1.0f - bf) * (1.0f - bf);
-                cv.glow_circle(maw_x, maw_y, br * 1.45f, {1.0f, 0.38f, 0.05f}, bi * 1.35f);
-                cv.glow_circle(maw_x, maw_y, br * 0.72f, {1.0f, 0.94f, 0.58f}, bi * 1.40f);
-                cv.draw_ring(maw_x, maw_y, br * 1.15f, (3.6f - bf * 1.8f) * sc, {1.0f, 0.80f, 0.26f}, bi * 0.95f, true);
+                cv.glow_circle(maw_x, maw_y, std::min(br * 0.92f, 26.0f * sc), {1.0f, 0.34f, 0.04f}, bi * 0.58f);
+                cv.glow_circle(maw_x, maw_y, std::min(br * 0.46f, 13.0f * sc), {1.0f, 0.92f, 0.52f}, bi * 0.64f);
+                cv.draw_ring(maw_x, maw_y, br * 1.15f, (3.2f - bf * 1.6f) * sc, {1.0f, 0.78f, 0.24f}, bi * 0.92f, true);
                 if (t >= 62.72f) {
                     float bf2 = clampf((t - 62.72f) / 1.3f, 0.0f, 1.0f);
                     float bi2 = (1.0f - bf2) * (1.0f - bf2);
-                    cv.draw_ring(maw_x, maw_y, (5.0f + bf2 * 56.0f) * sc, 2.4f * sc, {1.0f, 0.96f, 0.75f}, bi2 * 0.85f, true);
+                    cv.draw_ring(maw_x, maw_y, (6.0f + bf2 * 58.0f) * sc, 2.2f * sc, {1.0f, 0.94f, 0.70f}, bi2 * 0.85f, true);
                 }
             }
 
             float cap_a = smoothstep(52.0f, 53.2f, t) * (1.0f - smoothstep(57.2f, 58.4f, t));
-            draw_text_centered(cv, "RELEASE THE KRAKEN!", H * 0.12f, std::max(1, int(std::round(W / 115.0f))),
+            draw_text_centered(cv, "RELEASE THE KRAKEN!", H * 0.11f, std::max(1, int(std::round(W / 115.0f))),
                                {1.0f, 0.60f, 0.25f}, {0.95f, 0.12f, 0.15f}, cap_a);
-            float b_a = smoothstep(62.2f, 62.8f, t) * (1.0f - smoothstep(64.6f, 65.4f, t));
-            draw_text_centered(cv, "HELLO BEASTIE!", H * 0.14f, std::max(1, int(std::round(W / 115.0f))),
-                               {1.0f, 0.98f, 0.65f}, {1.0f, 0.42f, 0.05f}, b_a);
+            float b_a = smoothstep(61.95f, 62.40f, t) * (1.0f - smoothstep(64.6f, 65.4f, t));
+            draw_text_centered(cv, "HELLO BEASTIE!", H * 0.10f, std::max(1, int(std::round(W / 120.0f))),
+                               {1.0f, 0.98f, 0.68f}, {1.0f, 0.44f, 0.06f}, b_a);
         }
 
         // =====================================================================
