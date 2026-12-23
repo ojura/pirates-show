@@ -1235,103 +1235,429 @@ static void draw_3d_compass(Canvas& cv, float cx, float cy, float R, float t, fl
     cv.fill_circle(n_c.first, n_c.second, 2.3f, {1.0f, 0.90f, 0.45f}, alpha);
 }
 
-// Procedural SDF Pirate Skull & Crossbones (Razor-sharp at any resolution!)
+// AAA Sculpted Procedural SDF Jolly Roger — Forged Cutlasses, Bandana & 3D Bone Relief
+static inline float smin_f(float a, float b, float k) {
+    float h = clampf(0.5f + 0.5f * (b - a) / std::max(k, 1e-4f), 0.0f, 1.0f);
+    return lerpf(b, a, h) - k * h * (1.0f - h);
+}
+
+static inline float smax_f(float a, float b, float k) {
+    return -smin_f(-a, -b, k);
+}
+
+static inline float sd_ell(float x, float y, float rx, float ry) {
+    float ex = x / rx, ey = y / ry;
+    float k0 = std::sqrt(ex * ex + ey * ey);
+    if (k0 < 1e-5f) return -std::min(rx, ry);
+    float k1 = std::sqrt((ex / rx) * (ex / rx) + (ey / ry) * (ey / ry));
+    return k0 * (k0 - 1.0f) / std::max(k1, 1e-5f);
+}
+
+static inline float sd_seg_pt(float px, float py, float ax, float ay, float bx, float by) {
+    float pax = px - ax, pay = py - ay;
+    float bax = bx - ax, bay = by - ay;
+    float h = clampf((pax * bax + pay * bay) / std::max(bax * bax + bay * bay, 1e-5f), 0.0f, 1.0f);
+    return std::hypot(pax - bax * h, pay - bay * h);
+}
+
 static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
                              bool cursed_emerald, float alpha) {
     if (alpha <= 0.01f) return;
 
-    // Crossed Cutlasses behind skull
+    // -------------------------------------------------------------------------
+    // 1) Crossed Forged Pirate Cutlasses (curved fuller blades, swept brass guards)
+    // -------------------------------------------------------------------------
+    Color steel_dark = cursed_emerald ? Color{0.16f, 0.34f, 0.36f} : Color{0.28f, 0.33f, 0.40f};
+    Color steel_mid  = cursed_emerald ? Color{0.44f, 0.76f, 0.74f} : Color{0.72f, 0.78f, 0.86f};
+    Color steel_edge = cursed_emerald ? Color{0.78f, 1.00f, 0.94f} : Color{0.97f, 0.99f, 1.00f};
+    Color brass_lo   = cursed_emerald ? Color{0.18f, 0.44f, 0.36f} : Color{0.44f, 0.26f, 0.06f};
+    Color brass_hi   = cursed_emerald ? Color{0.58f, 0.98f, 0.76f} : Color{1.00f, 0.84f, 0.32f};
+    Color grip_col   = cursed_emerald ? Color{0.07f, 0.14f, 0.14f} : Color{0.20f, 0.10f, 0.05f};
+
     for (int side = -1; side <= 1; side += 2) {
-        float ang = side * 0.62f;
+        float ang = side * 0.56f;
         float ca = std::cos(ang), sa = std::sin(ang);
         auto pt = [&](float u, float v) -> std::pair<float,float> {
-            return {cx + (u*ca - v*sa)*sc, cy + 4.5f*sc + (u*sa + v*ca)*sc};
+            // Slight organic saber curvature along the blade length
+            float bend = -0.0042f * std::max(0.0f, u + 16.0f) * std::max(0.0f, u + 16.0f) * float(side);
+            float vv = v + bend;
+            return {cx + (u * ca - vv * sa) * sc, cy + 5.2f * sc + (u * sa + vv * ca) * sc};
         };
-        // Curved steel blade
-        std::vector<std::pair<float,float>> blade = {
-            pt(-24.0f, -1.6f), pt(18.0f, -2.0f), pt(26.5f, 0.0f),
-            pt(19.0f,  2.1f),  pt(-24.0f, 1.4f)
+
+        // Blade spine/belly outline & beveled fuller steel shading
+        std::vector<std::pair<float,float>> spine_half = {
+            pt(-19.5f, -1.6f), pt(4.0f, -2.0f), pt(17.5f, -2.5f),
+            pt(26.8f,  0.1f),  pt(15.0f,  0.0f), pt(-19.5f,  0.0f)
         };
-        Color steel = cursed_emerald ? Color{0.42f, 0.72f, 0.70f} : Color{0.78f, 0.82f, 0.88f};
-        cv.fill_poly(blade, steel, alpha * 0.95f);
-        auto b0 = pt(-23.0f, -1.0f), b1 = pt(24.0f, -0.5f);
-        cv.draw_thick_line(b0.first, b0.second, b1.first, b1.second, 1.1f * sc, {0.98f, 0.99f, 1.0f}, alpha * 0.75f);
-        // Brass guard & pommel
-        auto g0 = pt(-22.0f, -5.2f), g1 = pt(-22.0f, 5.2f);
-        auto h0 = pt(-22.0f, 0.0f),  h1 = pt(-30.5f, 0.0f);
-        Color gold = cursed_emerald ? Color{0.45f, 0.88f, 0.62f} : Color{0.96f, 0.76f, 0.22f};
-        cv.draw_thick_line(g0.first, g0.second, g1.first, g1.second, 2.2f * sc, gold, alpha);
-        cv.draw_thick_line(h0.first, h0.second, h1.first, h1.second, 2.4f * sc, {0.35f, 0.18f, 0.08f}, alpha);
-        cv.fill_circle(h1.first, h1.second, 2.2f * sc, gold, alpha);
+        std::vector<std::pair<float,float>> edge_half = {
+            pt(-19.5f,  0.0f), pt(15.0f,  0.0f), pt(26.8f,  0.1f),
+            pt(19.0f,  2.55f), pt(4.0f,  2.25f), pt(-19.5f,  1.55f)
+        };
+        // Subtle dark forged contour for crisp contrast against bright god-rays/stars
+        std::vector<std::pair<float,float>> outline = {
+            pt(-19.8f, -2.0f), pt(4.0f, -2.4f), pt(17.8f, -2.9f),
+            pt(27.5f,  0.1f),  pt(19.2f,  2.95f), pt(4.0f,  2.65f), pt(-19.8f,  1.95f)
+        };
+        cv.fill_poly(outline, {0.02f, 0.02f, 0.04f}, alpha * 0.72f);
+        cv.fill_poly(spine_half, steel_dark, alpha * 0.96f);
+        cv.fill_poly(edge_half,  steel_mid,  alpha * 0.98f);
+
+        // Recessed blood-fuller groove along upper blade flat
+        for (int k = 0; k < 6; ++k) {
+            float u0 = -16.5f + k * 5.2f;
+            auto f0 = pt(u0, -0.75f), f1 = pt(u0 + 4.8f, -0.82f);
+            cv.draw_thick_line(f0.first, f0.second, f1.first, f1.second, 0.65f * sc,
+                               {0.05f, 0.07f, 0.11f}, alpha * 0.55f);
+        }
+        // Razor bevel highlight & animated metallic glint sweeping along blade edge
+        float glint_u = -16.0f + std::fmod(t * 22.0f + (side > 0 ? 18.0f : 0.0f), 46.0f);
+        for (int k = 0; k < 8; ++k) {
+            float u0 = -18.5f + k * 5.5f;
+            float u1 = std::min(26.4f, u0 + 5.6f);
+            auto e0 = pt(u0, u0 < 17.0f ? 1.85f : lerpf(2.2f, 0.1f, (u0 - 17.0f) / 9.8f));
+            auto e1 = pt(u1, u1 < 17.0f ? 1.85f : lerpf(2.2f, 0.1f, (u1 - 17.0f) / 9.8f));
+            float sh = std::exp(-std::pow((u0 - glint_u) / 5.5f, 2.0f));
+            Color ec = lerp_col(steel_edge * 0.72f, {1.0f, 1.0f, 1.0f}, sh);
+            cv.draw_thick_line(e0.first, e0.second, e1.first, e1.second, (0.72f + sh * 0.45f) * sc,
+                               ec, alpha * (0.70f + sh * 0.30f));
+        }
+
+        // Swept brass hand-guard shell, knuckle-bow, ribbed leather grip & weighted pommel
+        auto g_top = pt(-19.5f, -5.0f), g_mid = pt(-18.2f, 0.0f), g_bot = pt(-19.5f, 5.2f);
+        auto k_mid = pt(-24.2f,  4.8f), h_end = pt(-28.6f, 0.2f);
+        auto h_beg = pt(-19.5f,  0.0f);
+        // Guard bowl
+        std::vector<std::pair<float,float>> cup = {
+            pt(-19.5f, -4.6f), pt(-17.4f, -2.5f), pt(-17.0f, 0.0f),
+            pt(-17.4f,  2.8f), pt(-19.6f,  5.0f), pt(-21.2f, 3.2f), pt(-21.0f, -2.8f)
+        };
+        cv.fill_poly(cup, brass_lo, alpha * 0.96f);
+        cv.draw_thick_line(g_top.first, g_top.second, g_mid.first, g_mid.second, 1.45f * sc, brass_hi, alpha);
+        cv.draw_thick_line(g_mid.first, g_mid.second, g_bot.first, g_bot.second, 1.55f * sc, brass_hi, alpha);
+        // Knuckle-bow curving back to pommel
+        cv.draw_thick_line(g_bot.first, g_bot.second, k_mid.first, k_mid.second, 1.15f * sc, brass_lo, alpha);
+        cv.draw_thick_line(k_mid.first, k_mid.second, h_end.first, h_end.second, 1.10f * sc, brass_hi, alpha * 0.92f);
+        // Ribbed leather grip
+        cv.draw_thick_line(h_beg.first, h_beg.second, h_end.first, h_end.second, 2.35f * sc, grip_col, alpha);
+        for (int r = 1; r <= 4; ++r) {
+            float u = lerpf(-20.4f, -27.4f, float(r) / 5.0f);
+            auto r0 = pt(u, -1.25f), r1 = pt(u, 1.25f);
+            cv.draw_thick_line(r0.first, r0.second, r1.first, r1.second, 0.55f * sc, brass_lo, alpha * 0.78f);
+        }
+        // Faceted brass pommel cap
+        cv.fill_circle(h_end.first, h_end.second, 2.15f * sc, brass_lo, alpha);
+        cv.fill_circle(h_end.first - 0.35f * sc, h_end.second - 0.35f * sc, 1.35f * sc, brass_hi, alpha);
     }
 
-    // SDF Skull rendered per-pixel for lush 3D bone shading
-    int x0 = std::max(0, int(cx - 22*sc)), x1 = std::min(cv.W-1, int(cx + 22*sc));
-    int y0 = std::max(0, int(cy - 22*sc)), y1 = std::min(cv.H-1, int(cy + 22*sc));
+    // -------------------------------------------------------------------------
+    // 2) Fluttering Crimson / Cursed-Teal Bandana Knot & Silk Tails (right side)
+    // -------------------------------------------------------------------------
+    Color band_deep = cursed_emerald ? Color{0.03f, 0.14f, 0.15f} : Color{0.28f, 0.02f, 0.04f};
+    Color band_mid  = cursed_emerald ? Color{0.08f, 0.34f, 0.34f} : Color{0.68f, 0.07f, 0.10f};
+    Color band_hi   = cursed_emerald ? Color{0.26f, 0.70f, 0.64f} : Color{0.96f, 0.24f, 0.22f};
+    Color trim_gold = cursed_emerald ? Color{0.44f, 0.92f, 0.74f} : Color{0.96f, 0.74f, 0.24f};
+    {
+        float fl1 = std::sin(t * 4.2f) * 1.4f;
+        float fl2 = std::sin(t * 4.2f - 1.1f) * 2.2f;
+        auto wp = [&](float lx, float ly) -> std::pair<float,float> {
+            return {cx + lx * sc, cy + ly * sc};
+        };
+        // Two layered fluttering headscarf ribbons streaming off the temple knot
+        std::vector<std::pair<float,float>> tail_back = {
+            wp(11.6f, -9.0f), wp(17.2f, -6.5f + fl1 * 0.5f),
+            wp(22.4f, -1.8f + fl2), wp(19.0f, -0.6f + fl2 * 0.85f),
+            wp(15.2f, -4.0f + fl1 * 0.4f), wp(11.0f, -6.6f)
+        };
+        std::vector<std::pair<float,float>> tail_front = {
+            wp(12.2f, -8.5f), wp(18.6f, -9.8f - fl1 * 0.4f),
+            wp(23.8f, -6.2f + fl2 * 0.7f), wp(21.2f, -4.2f + fl2 * 0.5f),
+            wp(16.8f, -6.8f + fl1 * 0.3f), wp(11.6f, -6.2f)
+        };
+        cv.fill_poly(tail_back,  band_deep, alpha * 0.96f);
+        cv.fill_poly(tail_front, band_mid,  alpha * 0.98f);
+        auto ts0 = wp(12.8f, -8.3f), ts1 = wp(21.6f, -5.8f + fl2 * 0.6f);
+        cv.draw_thick_line(ts0.first, ts0.second, ts1.first, ts1.second, 0.75f * sc, band_hi, alpha * 0.80f);
+        auto kn = wp(12.2f, -7.8f);
+        cv.fill_circle(kn.first, kn.second, 2.55f * sc, band_deep, alpha);
+        cv.fill_circle(kn.first - 0.3f * sc, kn.second - 0.3f * sc, 1.75f * sc, band_mid, alpha);
+        cv.fill_circle(kn.first - 0.5f * sc, kn.second - 0.5f * sc, 0.80f * sc, band_hi, alpha * 0.85f);
+    }
 
-    // Pirate Bandana / Headscarf ribbon on top of skull
-    Color bone_hi = cursed_emerald ? Color{0.78f, 0.98f, 0.92f} : Color{0.97f, 0.94f, 0.84f};
-    Color bone_lo = cursed_emerald ? Color{0.18f, 0.42f, 0.44f} : Color{0.42f, 0.36f, 0.28f};
-    Color band_c  = cursed_emerald ? Color{0.10f, 0.38f, 0.35f} : Color{0.78f, 0.10f, 0.12f};
+    // -------------------------------------------------------------------------
+    // 3) AAA Per-Pixel 3D Sculpted SDF Skull (cranium, temples, brow ridges,
+    //    zygomatic cheekbones, piriform nasal cavity, maxilla & mandible teeth!)
+    // -------------------------------------------------------------------------
+    int x0 = std::max(0, int(cx - 20.0f * sc));
+    int x1 = std::min(cv.W - 1, int(cx + 20.0f * sc));
+    int y0 = std::max(0, int(cy - 20.0f * sc));
+    int y1 = std::min(cv.H - 1, int(cy + 20.0f * sc));
+
+    Color bone_abyss = cursed_emerald ? Color{0.05f, 0.14f, 0.16f} : Color{0.16f, 0.11f, 0.08f};
+    Color bone_lo    = cursed_emerald ? Color{0.17f, 0.42f, 0.44f} : Color{0.44f, 0.35f, 0.25f};
+    Color bone_mid   = cursed_emerald ? Color{0.46f, 0.78f, 0.72f} : Color{0.78f, 0.70f, 0.55f};
+    Color bone_hi    = cursed_emerald ? Color{0.84f, 1.00f, 0.94f} : Color{0.99f, 0.95f, 0.84f};
+    Color eye_core_c = cursed_emerald ? Color{0.16f, 1.00f, 0.62f} : Color{1.00f, 0.74f, 0.18f};
+    Color eye_hot_c  = cursed_emerald ? Color{0.82f, 1.00f, 0.92f} : Color{1.00f, 0.97f, 0.76f};
+    float pulse = 0.80f + 0.20f * std::sin(t * 6.5f);
+
+    // Skull silhouette signed distance (negative inside)
+    auto skull_sdf = [](float lx, float ly) -> float {
+        float ax = std::fabs(lx);
+        // Vaulted parietal cranium slightly wider up top, subtly pinched at temples
+        float d_cr = sd_ell(lx, ly + 4.4f, 12.6f, 10.6f);
+        float d_tm = sd_ell(ax - 10.6f, ly + 0.4f, 3.0f, 4.2f);
+        float d_body = smax_f(d_cr, -d_tm + 0.3f, 2.2f);
+        // Flaring sculptural zygomatic cheekbones
+        float d_ck = sd_ell(ax - 6.8f, ly + 0.2f - 2.6f, 4.8f, 3.9f);
+        d_ck = sd_ell(ax - 6.8f, ly - 2.3f, 4.7f, 3.8f);
+        d_body = smin_f(d_body, d_ck, 2.4f);
+        // Tapered maxilla (upper jaw) rounding cleanly into grinning dental arch
+        float d_mx = sd_ell(lx, ly - 6.2f, 7.6f, 4.8f);
+        d_body = smin_f(d_body, d_mx, 2.1f);
+        // Strong sculpted mandible (lower jaw / chin)
+        float d_jw = sd_ell(lx, ly - 10.6f, 6.2f, 3.8f);
+        float d_ch = sd_ell(lx, ly - 12.8f, 4.3f, 2.1f);
+        d_jw = smin_f(d_jw, d_ch, 1.4f);
+        // Subtle hollow pinch right at the side mouth corners between maxilla and mandible
+        float d_side_pinch = sd_ell(ax - 7.3f, ly - 8.2f, 2.2f, 2.0f);
+        d_body = smin_f(d_body, d_jw, 1.6f);
+        d_body = smax_f(d_body, -d_side_pinch, 0.9f);
+        return d_body;
+    };
+
+    // Eye socket distance (negative inside hollow orbit — tilted slightly outward like a real skull!)
+    auto eye_sdf = [](float lx, float ly) -> float {
+        float ax = std::fabs(lx);
+        // Angled almond-trapezoid orbital rim (meaner predatory brow dip toward nasal bridge)
+        float ex = ax - 4.7f;
+        float ey = (ly + 0.2f) + (ax - 4.7f) * 0.16f;
+        float d_orb = sd_ell(ex, ey, 3.45f, 3.10f);
+        // Flatten upper-inner orbital margin for fierce brow overhang
+        float d_brow_cut = -(ly + 2.35f - (ax - 4.5f) * 0.24f);
+        return smax_f(d_orb, d_brow_cut, 0.75f);
+    };
+
+    // Inverted heart / piriform nasal aperture
+    auto nose_sdf = [](float lx, float ly) -> float {
+        float ax = std::fabs(lx);
+        float lobe = sd_ell(ax - 1.05f, ly - 5.15f, 1.30f, 1.45f);
+        float apex = sd_ell(lx, ly - 3.65f, 1.05f + clampf(ly - 3.4f, 0.0f, 2.0f) * 0.35f, 1.35f);
+        return smin_f(lobe, apex, 0.55f);
+    };
+
+    // 3D Anatomical Relief Heightfield (for finite-difference surface normals!)
+    auto bone_height = [&](float lx, float ly) -> float {
+        float ax = std::fabs(lx);
+        float ds = skull_sdf(lx, ly);
+        // Base rounded dome plunging smoothly to 0 at silhouette edge
+        float dome = std::sqrt(clampf(-ds * 0.22f, 0.0f, 1.0f)) * 4.4f;
+        // Prominent supraorbital brow ridge arcing above both sockets
+        float brow = std::exp(-std::pow((ly + 3.05f - std::cos(lx * 0.30f) * 0.55f) / 1.15f, 2.0f))
+                   * std::exp(-std::pow(ax / 7.8f, 3.0f)) * 1.45f;
+        // Subtle glabella furrow right between brows
+        float glab = std::exp(-std::pow(lx / 1.35f, 2.0f) - std::pow((ly + 2.5f) / 1.3f, 2.0f)) * 0.75f;
+        // Sculpted zygomatic cheek arches sweeping under eye sockets
+        float cheek = std::exp(-std::pow((ax - 6.9f) / 2.6f, 2.0f) - std::pow((ly - 2.35f) / 1.85f, 2.0f)) * 1.35f;
+        // Recessed hollow cheeks below zygomatic arch
+        float hollow = std::exp(-std::pow((ax - 6.8f) / 2.2f, 2.0f) - std::pow((ly - 5.9f) / 1.9f, 2.0f)) * 1.25f;
+        // Rounded maxillary muzzle protrusion around upper teeth
+        float muzzle = std::exp(-std::pow(lx / 5.4f, 2.0f) - std::pow((ly - 7.1f) / 2.2f, 2.0f)) * 0.95f;
+        // Subtle temporal recess at upper sides
+        float temple = std::exp(-std::pow((ax - 9.8f) / 2.4f, 2.0f) - std::pow((ly + 2.6f) / 3.2f, 2.0f)) * 0.85f;
+        // Chin eminence boss
+        float chin = std::exp(-std::pow(lx / 3.4f, 2.0f) - std::pow((ly - 12.2f) / 1.6f, 2.0f)) * 1.05f;
+        // Subtle recessed eye & nose bevel rims
+        float de = eye_sdf(lx, ly);
+        float orb_dip = (de < 1.35f) ? -(1.35f - std::max(-0.5f, de)) * 1.30f : 0.0f;
+        float dn = nose_sdf(lx, ly);
+        float nos_dip = (dn < 0.8f) ? -(0.8f - std::max(-0.3f, dn)) * 1.15f : 0.0f;
+        // Weathered bone porosity & micro-relief
+        float grain = (vnoise2(lx * 0.55f + 11.3f, ly * 0.55f + 7.1f) - 0.5f) * 0.34f;
+        return dome + brow - glab + cheek - hollow + muzzle - temple + chin + orb_dip + nos_dip + grain;
+    };
+
+    const float aa_px = 0.85f / std::max(0.5f, sc);
+    const float eps   = 0.42f;
+    // Key light: dramatic upper-left warm moon / cursed glow + cool right rim
+    const float l1x = -0.46f, l1y = -0.60f, l1z = 0.65f;
+    const float l2x =  0.72f, l2y = -0.22f, l2z = 0.66f;
 
     for (int y = y0; y <= y1; ++y) {
         float ly = (y + 0.5f - cy) / sc;
         for (int x = x0; x <= x1; ++x) {
             float lx = (x + 0.5f - cx) / sc;
+            float ds = skull_sdf(lx, ly);
+            if (ds > aa_px + 1.2f) continue;
 
-            // Cranium ellipse + cheekbones + jaw
-            float d_cranium = std::sqrt((lx/13.2f)*(lx/13.2f) + ((ly+3.2f)/12.0f)*((ly+3.2f)/12.0f)) - 1.0f;
-            float d_cheekL  = std::sqrt(((lx+7.5f)/5.0f)*((lx+7.5f)/5.0f) + ((ly-3.0f)/4.2f)*((ly-3.0f)/4.2f)) - 1.0f;
-            float d_cheekR  = std::sqrt(((lx-7.5f)/5.0f)*((lx-7.5f)/5.0f) + ((ly-3.0f)/4.2f)*((ly-3.0f)/4.2f)) - 1.0f;
-            float d_jaw     = std::max(std::fabs(lx) - 6.8f + std::max(0.0f, ly-6.0f)*0.32f,
-                                       std::fabs(ly - 8.2f) - 5.2f) / 11.0f;
+            // Soft dark drop-shadow contour halo around skull silhouette for AAA pop
+            if (ds > aa_px) {
+                float sh_a = clampf(1.0f - (ds - aa_px) / 1.2f, 0.0f, 1.0f);
+                cv.blend_px(x, y, {0.01f, 0.01f, 0.025f}, sh_a * 0.52f * alpha);
+                continue;
+            }
 
-            float d_skull = std::min({d_cranium, d_cheekL, d_cheekR, d_jaw});
-            if (d_skull < 0.0f) {
-                // Hollow eye sockets
-                float eL = std::sqrt(((lx+4.8f)/3.6f)*((lx+4.8f)/3.6f) + ((ly+0.8f)/3.4f)*((ly+0.8f)/3.4f));
-                float eR = std::sqrt(((lx-4.8f)/3.6f)*((lx-4.8f)/3.6f) + ((ly+0.8f)/3.4f)*((ly+0.8f)/3.4f));
-                // Nasal cavity (inverted heart/triangle)
-                float nose = std::sqrt(((lx)/2.0f)*((lx)/2.0f) + ((ly-4.5f)/2.5f)*((ly-4.5f)/2.5f));
-                // Teeth slits
-                bool tooth_gap = (ly > 7.6f && ly < 12.6f && std::fabs(lx) < 6.0f &&
-                                  (std::fmod(std::fabs(lx) + 0.9f, 2.2f) < 0.48f || std::fabs(ly - 10.2f) < 0.42f));
+            float cov = 1.0f - smoothstep(-aa_px, aa_px, ds);
+            float px_a = cov * alpha;
+            float ax = std::fabs(lx);
 
-                if (eL < 1.0f || eR < 1.0f) {
-                    cv.blend_px(x, y, {0.02f, 0.02f, 0.04f}, alpha);
-                    // Glowing emerald/amber eye core!
-                    float core = std::min(eL, eR);
-                    if (core < 0.62f) {
-                        float pulse = 0.78f + 0.22f * std::sin(t * 7.0f);
-                        Color eye_c = cursed_emerald ? Color{0.15f, 1.0f, 0.62f} : Color{1.0f, 0.72f, 0.18f};
-                        cv.add_px(x, y, eye_c, (1.0f - core / 0.62f) * pulse * alpha * 1.25f);
-                    }
-                } else if (nose < 1.0f && ly > 2.2f) {
-                    cv.blend_px(x, y, {0.03f, 0.03f, 0.05f}, alpha);
-                } else if (tooth_gap) {
-                    cv.blend_px(x, y, {0.08f, 0.06f, 0.08f}, alpha);
-                } else {
-                    // 3D Spherical normal shading
-                    float nz = std::sqrt(std::max(0.05f, 1.0f - clampf((lx*lx + ly*ly) / 210.0f, 0.0f, 0.95f)));
-                    float light = clampf(0.32f + 0.68f * (nz * 0.85f - lx * 0.025f - ly * 0.02f), 0.1f, 1.0f);
-                    // Crimson bandana across forehead!
-                    float band_y = -6.8f + 0.9f * std::sin(lx * 0.25f);
-                    if (ly < band_y && ly > band_y - 5.2f) {
-                        Color bc = band_c * (0.45f + 0.65f * light);
-                        cv.blend_px(x, y, bc, alpha);
-                    } else {
-                        Color bc = lerp_col(bone_lo, bone_hi, light);
-                        cv.blend_px(x, y, bc, alpha);
+            // Bandana wrapping cleanly across the forehead & upper cranium!
+            float band_edge = -5.6f + 0.85f * std::cos(lx * 0.24f) + 0.25f * std::sin(lx * 0.72f);
+            bool on_bandana = (ly < band_edge && skull_sdf(lx, ly) < 0.0f);
+
+            // Eye sockets (hollowed orbital abyss + pulsing ember/emerald irises!)
+            float de = eye_sdf(lx, ly);
+            if (!on_bandana && de < 0.0f) {
+                float depth = clampf(-de / 2.9f, 0.0f, 1.0f);
+                Color sock_c = lerp_col({0.07f, 0.04f, 0.06f}, {0.01f, 0.01f, 0.02f}, smoothstep(0.0f, 0.55f, depth));
+                // Luminous spectral eye core nestled deep under the brow overhang
+                float ex_c = ax - 4.55f, ey_c = ly + 0.05f;
+                float d_core = std::hypot(ex_c * 0.92f, ey_c * 1.15f);
+                if (d_core < 2.25f) {
+                    float g = 1.0f - d_core / 2.25f;
+                    sock_c = sock_c + eye_core_c * (g * g * 1.35f * pulse);
+                    if (d_core < 0.95f) {
+                        sock_c = sock_c + eye_hot_c * ((1.0f - d_core / 0.95f) * 1.15f * pulse);
                     }
                 }
+                // Faint upper-socket bone shadow rim from overhanging brow ridge
+                if (ly < -1.1f) sock_c = sock_c * 0.62f;
+                cv.blend_px(x, y, sock_c, px_a);
+                continue;
+            }
+
+            // Piriform nasal cavity with sharp central bony septum divider!
+            float dn = nose_sdf(lx, ly);
+            if (!on_bandana && dn < 0.0f) {
+                float d_sep = std::fabs(lx) - (0.28f - clampf(5.5f - ly, 0.0f, 2.0f) * 0.08f);
+                if (d_sep < 0.0f && ly > 4.2f) {
+                    // Thin illuminated bone septum peeking down the nasal bridge
+                    cv.blend_px(x, y, lerp_col(bone_lo, bone_mid, 0.65f), px_a);
+                } else {
+                    float d_n = clampf(-dn / 1.4f, 0.0f, 1.0f);
+                    Color nc = lerp_col({0.09f, 0.06f, 0.06f}, {0.01f, 0.01f, 0.02f}, smoothstep(0.0f, 0.6f, d_n));
+                    cv.blend_px(x, y, nc, px_a);
+                }
+                continue;
+            }
+
+            // Sculpted individual rounded upper & lower teeth with pointed canines and dark gumline cavity!
+            bool in_mouth_box = (!on_bandana && ly > 7.1f && ly < 11.4f && ax < 5.75f);
+            if (in_mouth_box) {
+                // Slight menacing smile arc curving upward at corners
+                float mouth_y = 9.25f - (ax / 6.0f) * (ax / 6.0f) * 0.85f;
+                float mouth_half = 1.95f - (ax / 6.2f) * 0.65f;
+                float dy_m = ly - mouth_y;
+                if (std::fabs(dy_m) < mouth_half) {
+                    // 7 sculpted teeth across upper arch & 7 across lower arch (with wider central incisors & sharp canines!)
+                    float tx_pos = (lx + 5.6f) / 1.60f;
+                    int   t_idx  = int(std::floor(tx_pos));
+                    float t_loc  = (tx_pos - float(t_idx)) - 0.5f; // -0.5..+0.5
+                    bool is_upper = (dy_m < 0.0f);
+                    float t_dist = std::fabs(dy_m);
+                    // Canine positions (idx 1 & 5) jut slightly longer and taper sharper
+                    bool is_canine = (t_idx == 1 || t_idx == 5);
+                    float tooth_w = (t_idx == 3 ? 0.34f : (is_canine ? 0.38f : 0.42f))
+                                  - (is_canine ? t_dist * 0.14f : t_dist * 0.04f);
+                    float tooth_h = (is_canine ? 1.52f : 1.28f) - (ax / 6.5f) * 0.25f;
+                    // Individual tooth crown & subtle recessed gum shadow near bite gap
+                    float edge_x = tooth_w - std::fabs(t_loc);
+                    float edge_y = tooth_h - (mouth_half - t_dist);
+                    bool in_tooth = (t_idx >= 0 && t_idx <= 6 && edge_x > 0.0f && t_dist > (is_upper ? 0.22f : 0.26f)
+                                     && edge_y > -0.35f);
+                    if (in_tooth) {
+                        // Curved cylindrical tooth enamel shading (brighter center ridge, darker interdental crevices!)
+                        float cyl = clampf(1.0f - (t_loc / std::max(0.18f, tooth_w)) * (t_loc / std::max(0.18f, tooth_w)), 0.0f, 1.0f);
+                        float tip_shade = clampf(1.0f - (mouth_half - t_dist) / std::max(0.4f, mouth_half) * 0.45f, 0.45f, 1.0f);
+                        float enamel = clampf((0.40f + 0.62f * std::sqrt(cyl)) * tip_shade, 0.15f, 1.0f);
+                        Color tc = lerp_col(bone_lo, bone_hi, enamel);
+                        cv.blend_px(x, y, tc, px_a);
+                    } else {
+                        // Dark grinning maw cavity behind teeth
+                        Color gap_c = {0.025f, 0.015f, 0.025f};
+                        if (std::fabs(dy_m) < 0.24f) gap_c = {0.01f, 0.008f, 0.015f};
+                        cv.blend_px(x, y, gap_c, px_a);
+                    }
+                    continue;
+                }
+            }
+
+            // Compute finite-difference 3D surface normal from our sculpted anatomical heightfield!
+            float h0 = bone_height(lx, ly);
+            float hx = bone_height(lx + eps, ly) - h0;
+            float hy = bone_height(lx, ly + eps) - h0;
+            float nx = -hx * 0.92f;
+            float ny = -hy * 0.92f;
+            float nz = 1.0f;
+            float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+            nx /= nlen; ny /= nlen; nz /= nlen;
+
+            // Dual lighting: warm/emerald overhead-left key + crisp silhouette rim bounce!
+            float ndotl1 = clampf(nx * l1x + ny * l1y + nz * l1z, 0.0f, 1.0f);
+            float ndotl2 = clampf(nx * l2x + ny * l2y + nz * l2z, 0.0f, 1.0f);
+            float fres   = std::pow(clampf(1.0f - nz, 0.0f, 1.0f), 2.5f);
+            float ao     = clampf(0.42f + 0.58f * smoothstep(-3.6f, 0.0f, -(-ds)) , 0.35f, 1.0f);
+            ao = clampf(0.40f + 0.60f * smoothstep(0.0f, 2.8f, -ds), 0.32f, 1.0f);
+            // Extra contact AO hugging eye sockets, nose & forehead bandana shadow edge!
+            if (!on_bandana) {
+                ao *= clampf(0.55f + 0.45f * smoothstep(0.0f, 1.35f, de), 0.42f, 1.0f);
+                ao *= clampf(0.62f + 0.38f * smoothstep(0.0f, 1.05f, dn), 0.50f, 1.0f);
+                float under_band = ly - band_edge;
+                if (under_band >= 0.0f && under_band < 2.2f) {
+                    ao *= lerpf(0.42f, 1.0f, under_band / 2.2f);
+                }
+            }
+
+            if (on_bandana) {
+                // Woven cloth folds across the headscarf + subtle antique gold/teal embroidered border trim!
+                float fold_w = 0.5f + 0.5f * std::sin(lx * 0.48f + (ly - band_edge) * 0.92f);
+                float weave  = (vnoise2(lx * 1.4f, ly * 1.4f) - 0.5f) * 0.14f;
+                float lit    = clampf((0.20f + 0.85f * ndotl1) * (0.72f + 0.34f * fold_w) + fres * 0.25f + weave, 0.08f, 1.15f);
+                Color bc = (lit < 0.48f)
+                    ? lerp_col(band_deep, band_mid, lit / 0.48f)
+                    : lerp_col(band_mid,  band_hi,  clampf((lit - 0.48f) / 0.62f, 0.0f, 1.0f));
+                // Embroidered stitched hem running along the lower brow edge of the bandana
+                float hem_d = band_edge - ly;
+                if (hem_d > 0.35f && hem_d < 1.35f) {
+                    float stitch = 0.65f + 0.35f * std::sin(lx * 2.2f);
+                    bc = lerp_col(bc, trim_gold * (0.55f + 0.55f * lit), 0.78f * stitch);
+                }
+                // Faint aged gold skull-cloth specular sheen
+                bc = bc + Color{0.95f, 0.85f, 0.75f} * (std::pow(ndotl1, 10.0f) * 0.18f);
+                cv.blend_px(x, y, bc, px_a);
+            } else {
+                // Weathered antique ivory bone with micro-pitting, aged temple hairline crack & eye-glow bounce!
+                float grain = vnoise2(lx * 0.65f + 3.7f, ly * 0.65f - 2.1f);
+                float crack_x = 3.2f + std::sin(ly * 0.85f) * 0.65f + (grain - 0.5f) * 0.35f;
+                float crack = (ly > band_edge && ly < -1.8f)
+                    ? std::exp(-std::pow((lx - crack_x) / 0.22f, 2.0f)) * 0.52f : 0.0f;
+                float spec = std::pow(clampf(nx * (-0.30f) + ny * (-0.45f) + nz * 0.84f, 0.0f, 1.0f), 14.0f);
+                float shade = clampf((0.14f + 0.82f * ndotl1 + 0.16f * ndotl2) * ao * (0.90f + 0.18f * grain) - crack, 0.0f, 1.25f);
+                Color bc;
+                if (shade < 0.30f)      bc = lerp_col(bone_abyss, bone_lo,  shade / 0.30f);
+                else if (shade < 0.70f) bc = lerp_col(bone_lo,    bone_mid, (shade - 0.30f) / 0.40f);
+                else                    bc = lerp_col(bone_mid,   bone_hi,  clampf((shade - 0.70f) / 0.48f, 0.0f, 1.0f));
+                bc = bc + bone_hi * (spec * 0.28f + fres * 0.20f);
+
+                // Dramatic emerald/gold emissive light bouncing onto the inner orbital & cheek rims!
+                float eye_dist = std::max(0.0f, de);
+                float bounce = std::exp(-eye_dist * 0.92f) * (0.55f + 0.45f * pulse);
+                bc = bc + eye_core_c * (bounce * 0.46f);
+                // Cool moonlight / warm rim kick along right silhouette edge
+                bc = bc + (cursed_emerald ? Color{0.18f, 0.88f, 0.82f} : Color{0.68f, 0.78f, 0.98f}) * (fres * ndotl2 * 0.34f);
+
+                // Tiny gold tooth gleam on the upper-left canine!
+                if (ly > 7.8f && ly < 8.8f && lx > -4.6f && lx < -3.0f && !cursed_emerald) {
+                    bc = lerp_col(bc, {1.0f, 0.86f, 0.32f}, 0.72f);
+                }
+                cv.blend_px(x, y, bc, px_a);
             }
         }
     }
-    // Glowing halos over eye sockets
-    float eye_pulse = 0.55f + 0.25f * std::sin(t * 7.0f);
-    Color eye_glow = cursed_emerald ? Color{0.10f, 1.0f, 0.55f} : Color{1.0f, 0.65f, 0.15f};
-    cv.glow_circle(cx - 4.8f*sc, cy - 0.8f*sc, 6.2f*sc, eye_glow, eye_pulse * alpha);
-    cv.glow_circle(cx + 4.8f*sc, cy - 0.8f*sc, 6.2f*sc, eye_glow, eye_pulse * alpha);
+
+    // Subtle crisp atmospheric halos pulsing over the recessed eye sockets
+    Color eye_glow = cursed_emerald ? Color{0.12f, 1.0f, 0.58f} : Color{1.0f, 0.65f, 0.14f};
+    cv.glow_circle(cx - 4.55f * sc, cy - 0.10f * sc, 6.8f * sc, eye_glow, (0.42f + 0.22f * pulse) * alpha);
+    cv.glow_circle(cx + 4.55f * sc, cy - 0.10f * sc, 6.8f * sc, eye_glow, (0.42f + 0.22f * pulse) * alpha);
 }
 
 // 3D Rotating Aztec Gold Medallion (Act 3)
