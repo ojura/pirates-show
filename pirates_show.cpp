@@ -2258,9 +2258,9 @@ static void draw_kraken_tentacle(Canvas& cv, const KrakenTentacle& td,
         // Explosive radial outward recoil whip straight away from the exploding mantle!
         float shock_splay = side_sgn * blast_shock * (0.55f + f * 0.95f);
         // Violent uncoordinated spasming flails after detonations
-        float spasm = agony_thrash * (
-            std::sin(t * (22.0f + td.speed * 2.4f) + td.phase * 2.7f - f * 7.8f) * (0.55f + f * 1.15f)
-            + std::cos(t * 37.0f + td.phase * 4.1f + f * 4.5f) * (0.28f + f * 0.62f)
+        float spasm = agony_thrash * (1.0f - 0.70f * collapse) * 0.62f * (
+            std::sin(t * (9.0f + td.speed * 1.1f) + td.phase * 2.7f - f * 6.2f) * (0.55f + f * 1.15f)
+            + std::cos(t * 15.0f + td.phase * 4.1f + f * 3.6f) * (0.28f + f * 0.62f)
         );
         // Dying limbs buckle heavily outward/downward like wet heavy rope losing muscle tone
         float droop = side_sgn * collapse * (0.48f + f * f * 1.55f) * droop_scale;
@@ -2268,7 +2268,7 @@ static void draw_kraken_tentacle(Canvas& cv, const KrakenTentacle& td,
         float curl = td.dir + wave * (1.0f - collapse * 0.6f) + shock_splay + spasm + droop;
         if (f > 0.56f) {
             float cf = (f - 0.56f) / 0.44f;
-            float tip_tight = 1.0f - blast_shock * 0.72f + agony_thrash * 0.35f * std::sin(t * 25.0f + td.phase);
+            float tip_tight = 1.0f - blast_shock * 0.72f + agony_thrash * 0.35f * std::sin(t * 10.0f + td.phase);
             curl += td.curl_sign * cf * cf * (3.2f + 1.1f * roar_amt) * tip_tight;
         }
         float dx = std::sin(curl) * seg_len;
@@ -2464,8 +2464,9 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
 
     // Colossal Armored Cephalopod Mantle / Head + Funnel Maw with full rigid-body whiplash & tilt!
     float maw_open  = std::max({roar_amt, ks.jaw_open_boost, ks.jaw_unhinge * 0.95f});
-    float trem_x    = (ks.choke_tremor * 1.45f + ks.blast_shock * 2.15f + agony * 0.55f) * std::sin(t * 79.0f) * sc;
-    float trem_y    = (ks.choke_tremor * 1.05f + ks.blast_shock * 1.85f + agony * 0.45f) * std::cos(t * 97.0f) * sc;
+    const float alive = 1.0f - clampf(ks.death_collapse, 0.0f, 1.0f); // the tremor dies with the beast
+    float trem_x    = (ks.choke_tremor * 0.85f + ks.blast_shock * 1.15f + agony * 0.35f) * alive * std::sin(t * 34.0f) * sc;
+    float trem_y    = (ks.choke_tremor * 0.60f + ks.blast_shock * 0.95f + agony * 0.28f) * alive * std::cos(t * 41.0f) * sc;
     float hcx_w     = cx - lunge * 6.5f * sc + ks.recoil_x * sc + trem_x;
     float head_y_w  = std::max(ks.head_y + trem_y, ks.head_y_min);
     float maw_off_y = (15.5f - maw_open * 3.2f + chomp * 2.2f + ks.jaw_unhinge * 3.8f) * sc;
@@ -2511,7 +2512,7 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
                 float width_mod = 1.0f - 0.24f * clampf(-dy, 0.0f, 1.0f)
                                 + 0.22f * std::exp(-std::pow((dy + 0.45f) * 3.0f, 2.0f))
                                 + 0.24f * b_env
-                                + ks.blast_shock * 0.16f * std::sin(dy * 9.0f + t * 44.0f)
+                                + ks.blast_shock * 0.12f * std::sin(dy * 9.0f + t * 22.0f)
                                 - dent;
                 float u = dx / std::max(0.35f, width_mod);
                 float fin = std::exp(-std::pow((std::fabs(dx) - 0.95f) * 3.2f, 2.0f)
@@ -2646,7 +2647,7 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
                 for (int r_i = 0; r_i < N_RIB; ++r_i) {
                     float f = float(r_i) / float(N_RIB - 1);
                     float rx = gx + fs * (f * jlen * 1.28f);
-                    float cy_r = gy - f * f * 8.2f * sc + std::sin(t * 36.0f - f * 7.5f + fs * 1.7f) * (0.7f + f * 2.4f) * sc;
+                    float cy_r = gy - f * f * 8.2f * sc + std::sin(t * 22.0f - f * 7.5f + fs * 1.7f) * (0.7f + f * 2.4f) * sc;
                     float hw = jw0 * (0.85f + f * 1.55f) * (1.0f - smoothstep(0.68f, 1.0f, f) * 0.72f);
                     soot_up.push_back({rx, cy_r - hw});
                     soot_lo.push_back({rx, cy_r + hw});
@@ -2660,7 +2661,7 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
                 for (int r_i = 0; r_i < 8; ++r_i) {
                     float f = float(r_i) / 7.0f;
                     float rx = gx + fs * (f * jlen * 0.96f);
-                    float wob = std::sin(t * 58.0f - f * 9.0f + fs * 2.3f) * (0.5f + f * 1.6f) * sc;
+                    float wob = std::sin(t * 32.0f - f * 9.0f + fs * 2.3f) * (0.5f + f * 1.6f) * sc;
                     float root_env = smoothstep(0.0f, 0.18f, f);
                     float jag = (r_i == 0) ? 1.0f : ((r_i % 2 == 1) ? 1.24f : 0.76f);
                     float cy_f = gy - f * f * 4.2f * sc + wob * root_env;
@@ -2677,8 +2678,8 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
                     {gx - fs * 0.35f * sc, gy},
                     {gx + fs * jlen * 0.10f, gy - jw0 * 0.38f},
                     {gx + fs * jlen * 0.26f, gy - jw0 * 0.44f},
-                    {gx + fs * jlen * 0.50f, gy - jw0 * 0.20f + std::sin(t * 62.0f + fs) * 0.45f * sc},
-                    {gx + fs * jlen * 0.72f, gy - 1.0f * sc + std::cos(t * 54.0f + fs) * 0.65f * sc},
+                    {gx + fs * jlen * 0.50f, gy - jw0 * 0.20f + std::sin(t * 34.0f + fs) * 0.45f * sc},
+                    {gx + fs * jlen * 0.72f, gy - 1.0f * sc + std::cos(t * 30.0f + fs) * 0.65f * sc},
                     {gx + fs * jlen * 0.50f, gy + jw0 * 0.18f},
                     {gx + fs * jlen * 0.26f, gy + jw0 * 0.40f},
                     {gx + fs * jlen * 0.10f, gy + jw0 * 0.36f}
@@ -2904,7 +2905,7 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
 
                     // Pupil shrinks to terrified pinprick & rolls wildly UP into the skull after boom #2!
                     float px_shift = lx - clampf(ks.target_dx * 0.28f * (1.0f - ks.eye_roll), -0.32f, 0.32f)
-                                   + (ks.eye_roll > 0.1f ? float(s) * 0.18f * std::sin(t * 26.0f + float(s)) : 0.0f);
+                                   + (ks.eye_roll > 0.1f ? float(s) * 0.18f * std::sin(t * 11.0f + float(s)) : 0.0f);
                     float py_shift = ly - clampf(ks.target_dy * 0.22f * (1.0f - ks.eye_roll), -0.24f, 0.24f)
                                    + ks.eye_roll * 0.56f;
                     float slit_w = lerpf(0.22f, 0.09f, clampf(std::max(eye_shock, agony), 0.0f, 1.0f));
@@ -3198,6 +3199,11 @@ int main(int argc, char** argv) {
         const float sc = std::min(W / 150.0f, H / 80.0f);
         float shx = (shake > 0.05f) ? rng.range(-shake, shake) * sc * 1.4f : 0.0f;
         float shy = (shake > 0.05f) ? rng.range(-shake, shake) * sc * 1.0f : 0.0f;
+        if (t >= 51.5f && t < 65.5f) {
+            // Kraken act: a continuous sway instead of a new random offset per frame, so the detail stays readable
+            shx = (vnoise2(t * 9.0f, 3.7f) * 2.0f - 1.0f) * shake * 0.35f * sc * 1.4f;
+            shy = (vnoise2(t * 8.0f, 17.3f) * 2.0f - 1.0f) * shake * 0.35f * sc;
+        }
 
         // Lightning intensity helper (synced to soundtrack thunder timestamps!)
         auto lightning_at = [&](float lt) -> float {
