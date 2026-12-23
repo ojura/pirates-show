@@ -1060,6 +1060,301 @@ static void draw_aztec_coin(Canvas& cv, float cx, float cy, float R, float t, fl
     }
 }
 
+// Crisp 4-point diamond specular glint for gold, jewels, and wet highlights
+static void draw_star_glint(Canvas& cv, float cx, float cy, float rad, const Color& col, float alpha) {
+    if (alpha <= 0.02f || rad < 0.8f) return;
+    cv.glow_circle(cx, cy, rad * 0.75f, col, alpha * 0.55f);
+    cv.draw_thick_line(cx - rad, cy, cx + rad, cy, std::max(0.7f, rad * 0.20f), col, alpha * 0.90f, true);
+    cv.draw_thick_line(cx, cy - rad, cx, cy + rad, std::max(0.7f, rad * 0.20f), col, alpha * 0.90f, true);
+    float d = rad * 0.45f;
+    cv.draw_thick_line(cx - d, cy - d, cx + d, cy + d, std::max(0.55f, rad * 0.14f), col, alpha * 0.55f, true);
+    cv.draw_thick_line(cx - d, cy + d, cx + d, cy - d, std::max(0.55f, rad * 0.14f), col, alpha * 0.55f, true);
+    cv.fill_circle(cx, cy, std::max(0.7f, rad * 0.24f), {1.0f, 0.99f, 0.94f}, alpha, true);
+}
+
+// AAA Isla de Muerta Treasure Cavern Hoard:
+// Multi-tier sculpted coin mountains, Chest of Cortez on stone altar, chalices, crown, sword, jewels & lagoon
+static void draw_treasure_hoard(Canvas& cv, float sc, float t, float curse, float torch_flick) {
+    const int W = cv.W, H = cv.H;
+    const float cx = W * 0.50f;
+    const float water_y = H * 0.895f;
+
+    // Gold palette shifts smoothly from warm torchlit bullion to eerie cursed moonlight silver-emerald
+    Color gold_shadow = lerp_col({0.14f, 0.07f, 0.015f}, {0.02f, 0.09f, 0.10f}, curse * 0.82f);
+    Color gold_bronze = lerp_col({0.48f, 0.27f, 0.045f}, {0.08f, 0.34f, 0.32f}, curse * 0.78f);
+    Color gold_rich   = lerp_col({0.88f, 0.62f, 0.12f},  {0.24f, 0.74f, 0.62f}, curse * 0.72f);
+    Color gold_bright = lerp_col({1.00f, 0.90f, 0.38f},  {0.58f, 1.00f, 0.86f}, curse * 0.68f);
+
+    // Deterministic hash for per-pixel metallic coin grain & sparkle facets
+    auto hash2 = [](int x, int y) -> float {
+        uint32_t h = uint32_t(x * 374761393u + y * 668265263u);
+        h = (h ^ (h >> 13)) * 1274126177u;
+        return float((h ^ (h >> 16)) & 0xFFFFu) / 65535.0f;
+    };
+
+    // Helper: draw a depth-shaded sculpted mountain of coins with 3D slope lighting & coin-disc micro-relief
+    auto draw_mound_layer = [&](float base_y, float peak_h, float spread, float shift_x,
+                                float shade_mul, float seed_off, float y_limit) {
+        std::vector<float> top_y(W);
+        for (int x = 0; x < W; ++x) {
+            float nx = (float(x) - (cx + shift_x * W)) / std::max(1.0f, W * spread);
+            float bell = std::exp(-nx * nx * 2.1f);
+            // Secondary flanking heaps & organic tumbled gold contours
+            float flank1 = std::exp(-std::pow((nx + 0.72f) * 1.9f, 2.0f)) * 0.55f;
+            float flank2 = std::exp(-std::pow((nx - 0.76f) * 1.8f, 2.0f)) * 0.58f;
+            float ridge  = std::sin(nx * 11.5f + seed_off) * 0.09f
+                         + std::cos(nx * 23.0f - seed_off * 1.7f) * 0.045f;
+            float h = clampf(bell + flank1 + flank2 + ridge * (0.4f + bell), 0.0f, 1.35f) * peak_h * sc;
+            top_y[x] = base_y - h;
+        }
+        int y_max = std::min(H - 1, int(y_limit));
+        for (int x = 0; x < W; ++x) {
+            int y0 = std::max(0, int(top_y[x]));
+            float slope = (x > 0 && x < W - 1) ? (top_y[x + 1] - top_y[x - 1]) * 0.5f : 0.0f;
+            // Light comes predominantly from overhead center beam + subtle warm side torches
+            float beam_prox = std::exp(-std::pow((float(x) - cx) / (W * 0.30f), 2.0f));
+            float torch_l = std::exp(-std::pow((float(x) - W * 0.14f) / (W * 0.22f), 2.0f)) * (1.0f - curse * 0.75f);
+            float torch_r = std::exp(-std::pow((float(x) - W * 0.86f) / (W * 0.22f), 2.0f)) * (1.0f - curse * 0.75f);
+            // Normal-based overhead & directional lighting
+            float nx_n = clampf(-slope / std::max(1.2f, sc * 1.6f), -0.85f, 0.85f);
+            float ny_n = -std::sqrt(std::max(0.05f, 1.0f - nx_n * nx_n));
+            float light_dir_x = clampf((cx - float(x)) / (W * 0.45f), -0.7f, 0.7f);
+            float ndotl = clampf(nx_n * light_dir_x - ny_n * 0.88f, 0.15f, 1.15f);
+
+            for (int y = y0; y <= y_max; ++y) {
+                float depth = float(y - y0) / std::max(1.0f, (y_max - y0) + 6.0f * sc);
+                // Procedural overlapping oval coin texture (rows of staggered tiny elliptical coins)
+                int cy_cell = int(float(y) / std::max(1.0f, 1.15f * sc));
+                int cx_cell = int((float(x) + (cy_cell & 1) * 1.1f * sc) / std::max(1.0f, 2.2f * sc));
+                float cell_h = hash2(cx_cell + int(seed_off * 17), cy_cell + int(seed_off * 31));
+                float fx_c = std::fmod((float(x) + (cy_cell & 1) * 1.1f * sc), std::max(1.0f, 2.2f * sc)) / std::max(1.0f, 2.2f * sc) - 0.5f;
+                float fy_c = std::fmod(float(y), std::max(1.0f, 1.15f * sc)) / std::max(1.0f, 1.15f * sc) - 0.5f;
+                float coin_dome = clampf(1.0f - (fx_c * fx_c * 3.2f + fy_c * fy_c * 3.6f), 0.0f, 1.0f);
+                // Subtle crevice AO between coins
+                float coin_lit = (0.38f + 0.62f * coin_dome) * (0.72f + 0.42f * cell_h);
+
+                // Animated specular flash as flickering torch/moonlight catches random coin facets
+                float glint_wave = std::sin(cell_h * 45.0f + t * (2.6f + cell_h * 2.4f) + x * 0.05f);
+                float spec = std::pow(clampf(glint_wave, 0.0f, 1.0f), 10.0f) * (0.55f + 0.75f * beam_prox);
+
+                // Combine AO, ridge lighting, torch warmth, and beam illumination
+                float ridge_rim = (y - y0 < std::max(1, int(1.6f * sc))) ? 0.24f : 0.0f;
+                float ao = 1.0f - depth * 0.55f;
+                float lit = (ndotl * coin_lit * ao * (0.62f + 0.52f * beam_prox) + ridge_rim + spec * 0.85f) * shade_mul;
+
+                Color col;
+                if (lit < 0.35f)      col = lerp_col(gold_shadow, gold_bronze, lit / 0.35f);
+                else if (lit < 0.78f) col = lerp_col(gold_bronze, gold_rich, (lit - 0.35f) / 0.43f);
+                else                  col = lerp_col(gold_rich,   gold_bright, clampf((lit - 0.78f) / 0.52f, 0.0f, 1.0f));
+
+                // Warm amber bounce on outer edges from cavern wall torches
+                float torch_w = (torch_l + torch_r) * (0.35f + 0.25f * torch_flick) * (1.0f - depth * 0.5f);
+                col = col + Color{0.42f, 0.16f, 0.02f} * torch_w;
+
+                // Subtle embedded gems (rubies, emeralds, sapphires) scattered organically in the pile
+                if (cell_h > 0.968f && coin_dome > 0.42f) {
+                    int gem_type = (cx_cell + cy_cell) % 3;
+                    Color gem_c = (gem_type == 0) ? Color{0.98f, 0.12f, 0.18f}
+                                : (gem_type == 1) ? Color{0.12f, 0.95f, 0.48f}
+                                                  : Color{0.18f, 0.48f, 1.00f};
+                    col = lerp_col(col, gem_c * (0.75f + 0.55f * spec), 0.85f);
+                }
+
+                cv.set_px(x, y, col);
+            }
+        }
+    };
+
+    // 1) Far background shadow treasure dunes (gives depth & scale to the cavern vault)
+    draw_mound_layer(H * 0.84f, 20.5f, 0.48f, -0.04f, 0.62f, 1.3f, water_y);
+
+    // 2) Carved Stone Aztec Pedestal & Overflowing Chest of Cortez in the center!
+    {
+        float ped_y = H * 0.745f;
+        float ped_w = 17.5f * sc, ped_h = 8.5f * sc;
+        Color stone_dark = lerp_col({0.14f, 0.11f, 0.09f}, {0.04f, 0.13f, 0.14f}, curse * 0.8f);
+        Color stone_hi   = lerp_col({0.34f, 0.27f, 0.20f}, {0.14f, 0.36f, 0.38f}, curse * 0.8f);
+        // Stepped stone altar block
+        std::vector<std::pair<float,float>> ped = {
+            {cx - ped_w * 0.85f, ped_y},
+            {cx + ped_w * 0.85f, ped_y},
+            {cx + ped_w * 1.12f, ped_y + ped_h},
+            {cx - ped_w * 1.12f, ped_y + ped_h},
+        };
+        cv.fill_poly(ped, stone_dark, 0.98f);
+        cv.draw_thick_line(cx - ped_w * 0.85f, ped_y, cx + ped_w * 0.85f, ped_y, std::max(1.0f, 1.3f * sc), stone_hi, 0.9f);
+        // Carved Aztec relief band on pedestal
+        for (int k = -4; k <= 4; ++k) {
+            float gx = cx + k * 3.1f * sc;
+            cv.draw_thick_line(gx, ped_y + 2.0f * sc, gx, ped_y + 5.0f * sc, std::max(0.8f, 1.0f * sc), stone_hi, 0.55f);
+        }
+
+        // Open Stone/Iron-bound Chest of Cortez overflowing with glowing gold!
+        float ch_w = 12.2f * sc, ch_h = 6.2f * sc;
+        float ch_top = ped_y - ch_h;
+        Color wood_dk = lerp_col({0.18f, 0.10f, 0.05f}, {0.05f, 0.14f, 0.14f}, curse * 0.75f);
+        Color iron_c  = lerp_col({0.58f, 0.44f, 0.18f}, {0.22f, 0.62f, 0.56f}, curse * 0.7f);
+
+        // Open hinged chest lid tilted back behind the mound of gold
+        std::vector<std::pair<float,float>> lid = {
+            {cx - ch_w * 0.96f, ch_top - 4.8f * sc},
+            {cx + ch_w * 0.96f, ch_top - 4.8f * sc},
+            {cx + ch_w * 0.88f, ch_top + 0.5f * sc},
+            {cx - ch_w * 0.88f, ch_top + 0.5f * sc},
+        };
+        cv.fill_poly(lid, wood_dk * 0.78f, 0.98f);
+        cv.draw_thick_line(cx - ch_w * 0.96f, ch_top - 4.8f * sc, cx + ch_w * 0.96f, ch_top - 4.8f * sc,
+                           std::max(1.0f, 1.2f * sc), iron_c, 0.95f);
+
+        // Overflowing radiant pile of Aztec coins heaped inside & spilling over chest lip!
+        Color chest_glow = lerp_col({1.0f, 0.82f, 0.22f}, {0.22f, 1.0f, 0.78f}, curse);
+        cv.glow_circle(cx, ch_top - 1.0f * sc, 16.0f * sc, chest_glow, 0.35f + 0.25f * curse);
+        for (int c_i = -10; c_i <= 10; ++c_i) {
+            float u = float(c_i) / 10.0f;
+            float hx = cx + u * ch_w * 0.88f;
+            float hy = ch_top - (1.0f - u * u) * 3.4f * sc;
+            cv.fill_circle(hx, hy, (1.8f + (1.0f - std::fabs(u)) * 1.1f) * sc,
+                           lerp_col(gold_rich, gold_bright, 0.45f + 0.45f * std::cos(u * 2.2f)), 0.98f);
+        }
+
+        // Chest front body with riveted brass/gold bands & skull lockplate
+        std::vector<std::pair<float,float>> body = {
+            {cx - ch_w, ch_top},
+            {cx + ch_w, ch_top},
+            {cx + ch_w * 0.94f, ped_y + 0.4f * sc},
+            {cx - ch_w * 0.94f, ped_y + 0.4f * sc},
+        };
+        cv.fill_poly(body, wood_dk, 1.0f);
+        cv.draw_thick_line(cx - ch_w, ch_top, cx + ch_w, ch_top, std::max(1.0f, 1.3f * sc), iron_c, 1.0f);
+        cv.draw_thick_line(cx - ch_w * 0.94f, ped_y, cx + ch_w * 0.94f, ped_y, std::max(0.9f, 1.1f * sc), iron_c, 0.95f);
+        for (float bx : {-0.75f, -0.35f, 0.35f, 0.75f}) {
+            cv.draw_thick_line(cx + ch_w * bx, ch_top, cx + ch_w * bx * 0.95f, ped_y,
+                               std::max(0.9f, 1.2f * sc), iron_c, 0.95f);
+        }
+        // Ornate lockplate center
+        cv.fill_circle(cx, ch_top + 2.4f * sc, 1.7f * sc, gold_bright, 0.98f);
+        cv.fill_circle(cx, ch_top + 2.4f * sc, 0.7f * sc, {0.05f, 0.03f, 0.02f}, 0.98f);
+
+        // Cascading golden stream spilling out the left & right corners of the chest!
+        for (int side = -1; side <= 1; side += 2) {
+            for (int k = 0; k < 6; ++k) {
+                float fk = float(k) / 5.0f;
+                float sx = cx + side * (ch_w * 0.72f + fk * 4.5f * sc);
+                float sy = ch_top + 0.5f * sc + fk * (ped_h + ch_h) * 0.85f;
+                cv.fill_circle(sx, sy, (1.3f + fk * 0.6f) * sc, lerp_col(gold_bright, gold_rich, fk * 0.6f), 0.96f);
+            }
+        }
+    }
+
+    // 3) Midground & Foreground Sculpted Mountains of Gold Coins (framing the altar & sweeping across frame)
+    draw_mound_layer(H * 0.89f, 13.8f, 0.44f, 0.02f, 0.96f, 4.7f, water_y);
+    draw_mound_layer(H * 0.92f,  9.2f, 0.58f, -0.26f, 1.06f, 9.1f, water_y);
+    draw_mound_layer(H * 0.92f,  9.8f, 0.54f,  0.28f, 1.08f, 13.4f, water_y);
+
+    // 4) Iconic Pirate Artifacts nestled into the gold mounds (chalices, crown, cutlass, pearl strand, gems!)
+    // Left ornate golden chalice (tilted in the coins)
+    {
+        float gx = W * 0.24f, gy = H * 0.805f;
+        std::vector<std::pair<float,float>> cup = {
+            {gx - 2.6f*sc, gy - 4.2f*sc}, {gx + 2.2f*sc, gy - 3.4f*sc},
+            {gx + 1.0f*sc, gy - 0.5f*sc}, {gx - 1.4f*sc, gy - 0.9f*sc}
+        };
+        cv.fill_poly(cup, gold_rich, 0.98f);
+        cv.draw_thick_line(gx - 2.6f*sc, gy - 4.2f*sc, gx + 2.2f*sc, gy - 3.4f*sc, std::max(0.9f, 1.1f*sc), gold_bright, 1.0f);
+        cv.draw_thick_line(gx - 0.2f*sc, gy - 0.7f*sc, gx - 0.8f*sc, gy + 2.6f*sc, std::max(1.0f, 1.2f*sc), gold_bronze, 1.0f);
+        cv.draw_thick_line(gx - 2.8f*sc, gy + 2.4f*sc, gx + 1.4f*sc, gy + 3.0f*sc, std::max(1.0f, 1.2f*sc), gold_rich, 1.0f);
+        cv.fill_circle(gx - 0.2f*sc, gy - 2.2f*sc, 0.95f*sc, {0.98f, 0.12f, 0.20f}, 0.98f); // ruby inset
+    }
+    // Right gilded goblet + tilted pirate cutlass thrust into the treasure!
+    {
+        float sx = W * 0.76f, sy = H * 0.80f;
+        // Steel blade jutting diagonally out of the gold
+        Color steel_lo = lerp_col({0.58f, 0.62f, 0.70f}, {0.32f, 0.75f, 0.78f}, curse * 0.55f);
+        Color steel_hi = {0.95f, 0.98f, 1.00f};
+        cv.draw_thick_line(sx, sy + 2.5f*sc, sx + 9.5f*sc, sy - 11.5f*sc, std::max(1.2f, 1.7f*sc), steel_lo, 0.98f);
+        cv.draw_thick_line(sx + 0.5f*sc, sy + 2.0f*sc, sx + 9.8f*sc, sy - 11.2f*sc, std::max(0.7f, 0.75f*sc), steel_hi, 0.90f);
+        // Brass basket hilt & grip
+        cv.draw_thick_line(sx + 5.8f*sc, sy - 10.2f*sc, sx + 11.6f*sc, sy - 6.6f*sc, std::max(1.1f, 1.5f*sc), gold_bright, 0.98f);
+        cv.draw_thick_line(sx + 9.4f*sc, sy - 11.4f*sc, sx + 12.2f*sc, sy - 15.0f*sc, std::max(1.2f, 1.7f*sc), {0.32f, 0.16f, 0.06f}, 0.98f);
+        cv.fill_circle(sx + 12.4f*sc, sy - 15.2f*sc, 1.15f*sc, gold_bright, 0.98f);
+    }
+    // Jeweled Royal Crown resting prominently on the left-center slope
+    {
+        float kx = W * 0.36f, ky = H * 0.835f;
+        std::vector<std::pair<float,float>> crown = {
+            {kx - 4.2f*sc, ky + 1.2f*sc},
+            {kx - 4.6f*sc, ky - 2.6f*sc},
+            {kx - 2.2f*sc, ky - 0.6f*sc},
+            {kx,           ky - 3.6f*sc},
+            {kx + 2.2f*sc, ky - 0.6f*sc},
+            {kx + 4.6f*sc, ky - 2.6f*sc},
+            {kx + 4.2f*sc, ky + 1.2f*sc},
+        };
+        cv.fill_poly(crown, gold_bright, 0.98f);
+        cv.draw_thick_line(kx - 4.2f*sc, ky + 0.9f*sc, kx + 4.2f*sc, ky + 0.9f*sc, std::max(1.0f, 1.3f*sc), gold_bronze, 0.95f);
+        cv.fill_circle(kx, ky - 0.2f*sc, 1.0f*sc, {0.98f, 0.10f, 0.22f}, 0.98f);
+        cv.fill_circle(kx - 2.4f*sc, ky - 0.1f*sc, 0.8f*sc, {0.14f, 0.95f, 0.45f}, 0.98f);
+        cv.fill_circle(kx + 2.4f*sc, ky - 0.1f*sc, 0.8f*sc, {0.18f, 0.52f, 1.00f}, 0.98f);
+    }
+    // Draped Pearl Necklace & Ornate Chalice on right-center slope
+    {
+        float px0 = W * 0.61f, py0 = H * 0.825f;
+        for (int p_i = 0; p_i < 9; ++p_i) {
+            float u = float(p_i) / 8.0f;
+            float px = px0 + (u - 0.5f) * 11.0f * sc;
+            float py = py0 + std::sin(u * PI) * 3.4f * sc;
+            cv.fill_circle(px, py, 0.85f * sc, lerp_col({0.95f, 0.92f, 0.84f}, {0.72f, 1.0f, 0.95f}, curse * 0.5f), 0.96f);
+        }
+    }
+
+    // 5) Crisp Foreground Individual Gold Coins & Animated 4-Point Specular Star Glints!
+    Rng trng(8821u);
+    for (int i = 0; i < 65; ++i) {
+        float fx = trng.range(0.06f, 0.94f);
+        float gx = fx * W;
+        float dist_c = std::fabs(fx - 0.50f);
+        float gy = H * trng.range(0.79f + dist_c * 0.10f, 0.885f);
+        float cr = trng.range(0.85f, 1.55f) * sc;
+        float ph = trng.range(0.0f, 6.28f);
+        float tw = 0.5f + 0.5f * std::sin(t * trng.range(2.2f, 4.8f) + ph);
+        cv.fill_circle(gx, gy, cr, lerp_col(gold_bronze, gold_rich, 0.35f + 0.65f * tw), 0.92f);
+        cv.fill_circle(gx - cr * 0.25f, gy - cr * 0.25f, cr * 0.45f, gold_bright, 0.70f * tw);
+    }
+    // High-impact twinkling 4-point star glints across the hoard & chest!
+    const float glint_pos[14][3] = {
+        {0.50f, 0.675f, 0.0f}, {0.46f, 0.695f, 1.1f}, {0.54f, 0.695f, 2.3f},
+        {0.36f, 0.815f, 0.7f}, {0.24f, 0.785f, 1.9f}, {0.77f, 0.725f, 3.1f},
+        {0.62f, 0.835f, 4.2f}, {0.18f, 0.845f, 2.8f}, {0.84f, 0.835f, 5.1f},
+        {0.42f, 0.775f, 3.7f}, {0.58f, 0.770f, 0.4f}, {0.30f, 0.855f, 4.9f},
+        {0.70f, 0.850f, 1.5f}, {0.50f, 0.810f, 2.6f},
+    };
+    Color glint_col = lerp_col({1.0f, 0.96f, 0.72f}, {0.72f, 1.0f, 0.94f}, curse * 0.75f);
+    for (int g = 0; g < 14; ++g) {
+        float pulse = std::pow(0.5f + 0.5f * std::sin(t * 3.1f + glint_pos[g][2]), 4.0f);
+        if (pulse > 0.12f) {
+            draw_star_glint(cv, W * glint_pos[g][0], H * glint_pos[g][1],
+                            (2.2f + 2.8f * pulse) * sc, glint_col, pulse * 0.95f);
+        }
+    }
+
+    // 6) Underground Cavern Lagoon in the immediate foreground reflecting gold & cursed moonlight!
+    int wy0 = std::max(0, int(water_y));
+    for (int y = wy0; y < H; ++y) {
+        float fy = float(y - wy0) / std::max(1.0f, float(H - wy0));
+        for (int x = 0; x < W; ++x) {
+            float rip = std::sin(x * 0.14f + t * 2.8f + fy * 14.0f) * std::cos(x * 0.06f - t * 1.9f);
+            float center_gl = std::exp(-std::pow((float(x) - cx) / (W * (0.28f + fy * 0.15f)), 2.0f));
+            Color water_base = lerp_col(lerp_col({0.05f, 0.03f, 0.015f}, {0.01f, 0.06f, 0.07f}, curse),
+                                        lerp_col({0.02f, 0.012f, 0.008f}, {0.005f, 0.03f, 0.04f}, curse), fy);
+            Color ref_c = lerp_col({0.95f, 0.68f, 0.16f}, {0.22f, 0.95f, 0.82f}, curse * 0.82f);
+            float ref_amt = center_gl * (0.28f + 0.42f * std::max(0.0f, rip)) * (1.0f - fy * 0.45f);
+            // Shoreline foam/glint right at water edge
+            float edge = (y - wy0 <= 1) ? 0.30f : 0.0f;
+            cv.set_px(x, y, water_base + ref_c * (ref_amt + edge * (0.4f + 0.6f * center_gl)));
+        }
+    }
+}
+
 // Draw Kraken Tentacles + Maw (Act 5)
 static void draw_kraken(Canvas& cv, float cx, float cy, float sc, float t, float roar_amt, float death_fade) {
     if (death_fade <= 0.01f) return;
@@ -1641,50 +1936,73 @@ int main(int argc, char** argv) {
             act_title = "ACT III : ISLA DE MUERTA";
             float curse = smoothstep(29.7f, 30.8f, t); // Moonlight snaps on at 30.0s!
             if (t >= 29.95f && t < 30.08f) { flash_white = 0.65f; shake = 2.2f; }
+            float torch_flick = 0.78f + 0.22f * std::sin(t * 11.3f) * std::cos(t * 6.7f);
 
-            // Cavern background: warm torchlight -> eerie moonlit emerald-cyan!
-            Color bg_top = lerp_col({0.08f, 0.04f, 0.02f}, {0.01f, 0.06f, 0.09f}, curse);
-            Color bg_bot = lerp_col({0.18f, 0.09f, 0.03f}, {0.02f, 0.14f, 0.15f}, curse);
+            // Rich sculpted cavern vault with rocky strata, skylight opening & stalactite arches
+            Color bg_top = lerp_col({0.055f, 0.025f, 0.012f}, {0.008f, 0.042f, 0.068f}, curse);
+            Color bg_bot = lerp_col({0.145f, 0.068f, 0.022f}, {0.018f, 0.115f, 0.125f}, curse);
             for (int y = 0; y < H; ++y) {
                 float fy = float(y) / H;
                 Color row_c = lerp_col(bg_top, bg_bot, fy);
                 for (int x = 0; x < W; ++x) {
-                    float stal = std::sin(x * 0.13f) * 6.0f + std::cos(x * 0.31f) * 3.0f;
-                    if (y < int(8.0f * sc + stal)) {
-                        cv.set_px(x, y, row_c * 0.35f);
-                    } else {
-                        cv.set_px(x, y, row_c);
+                    float nx = float(x) / W;
+                    float arch = std::fabs(nx - 0.50f) * 2.0f;
+                    // Textured cavern rock ribs & vaulted ceiling
+                    float rock_tex = 0.5f + 0.5f * std::sin(x * 0.09f + std::sin(y * 0.07f) * 2.1f);
+                    float stal_h = (5.5f + arch * arch * 18.0f
+                                    + std::sin(x * 0.14f) * 4.5f
+                                    + std::cos(x * 0.37f) * 2.4f) * sc;
+                    // Carve skylight opening right at center roof
+                    if (arch < 0.24f) stal_h *= smoothstep(0.10f, 0.24f, arch);
+                    Color c = row_c * (0.78f + 0.34f * rock_tex);
+                    if (y < int(stal_h)) {
+                        // Dark silhouette rock stalactite with rim light on its lower edge
+                        float edge = clampf(1.0f - (stal_h - float(y)) / std::max(1.2f, 2.2f * sc), 0.0f, 1.0f);
+                        Color rim = lerp_col({0.42f, 0.22f, 0.06f}, {0.20f, 0.72f, 0.78f}, curse);
+                        c = row_c * 0.24f + rim * (edge * edge * 0.45f * (1.0f - arch * 0.5f));
                     }
+                    cv.set_px(x, y, c);
                 }
             }
 
-            // Volumetric Moonlight Beam descending from cavern skylight!
-            if (curse > 0.01f) {
+            // Flickering cavern wall torches (warm amber bounce pools that dim as ghostly moonlight takes over)
+            for (int side = -1; side <= 1; side += 2) {
+                float tx = W * (side < 0 ? 0.11f : 0.89f);
+                float ty = H * 0.46f;
+                float t_str = (1.0f - curse * 0.65f) * torch_flick;
+                // Torch sconce bracket
+                cv.draw_thick_line(tx, ty + 2.0f * sc, tx, ty + 11.0f * sc, std::max(1.1f, 1.5f * sc), {0.16f, 0.10f, 0.06f}, 0.95f);
+                // Multi-layered flickering flame
+                float sway = std::sin(t * 14.0f + side * 2.0f) * 1.1f * sc;
+                cv.glow_circle(tx + sway * 0.4f, ty - 1.0f * sc, 26.0f * sc, {0.95f, 0.42f, 0.08f}, 0.32f * t_str);
+                cv.glow_circle(tx + sway * 0.6f, ty - 1.5f * sc,  9.5f * sc, {1.00f, 0.78f, 0.22f}, 0.65f * t_str);
+                cv.fill_circle(tx + sway,        ty - 2.0f * sc,  2.1f * sc, {1.00f, 0.96f, 0.72f}, 0.92f * t_str, true);
+            }
+
+            // Multi-shaft Volumetric God-Rays descending through the cavern skylight!
+            {
+                float beam_int = lerpf(0.18f, 0.62f, curse);
+                Color beam_col = lerp_col({0.95f, 0.76f, 0.38f}, {0.22f, 0.82f, 0.88f}, curse);
                 for (int y = 0; y < H; ++y) {
                     float fy = float(y) / H;
-                    float beam_w = (18.0f + fy * 34.0f) * sc;
-                    float beam_cx = W * 0.50f + (fy - 0.5f) * 14.0f * sc;
+                    float beam_w = (14.0f + fy * 38.0f) * sc;
+                    float beam_cx = W * 0.50f + (fy - 0.35f) * 11.0f * sc;
                     int bx0 = std::max(0, int(beam_cx - beam_w));
                     int bx1 = std::min(W - 1, int(beam_cx + beam_w));
                     for (int x = bx0; x <= bx1; ++x) {
                         float d = std::fabs(x - beam_cx) / beam_w;
-                        float glow = (1.0f - d*d) * (0.35f + 0.15f * std::sin(y * 0.08f - t * 3.0f));
-                        cv.add_px(x, y, {0.18f, 0.72f, 0.78f}, glow * curse * 0.45f);
+                        float env = (1.0f - d * d);
+                        env *= env;
+                        // Discrete diagonal light shafts + gentle atmospheric shimmer
+                        float shafts = 0.68f + 0.32f * std::sin((x - beam_cx) / std::max(1.0f, sc) * 0.42f + fy * 2.2f);
+                        float dust   = 0.88f + 0.12f * std::sin(y * 0.09f - t * 2.4f);
+                        cv.add_px(x, y, beam_col, env * shafts * dust * beam_int * (1.0f - fy * 0.28f));
                     }
                 }
             }
 
-            // Glittering Mountains of Aztec Gold Treasure along the bottom!
-            for (int x = 0; x < W; ++x) {
-                float nx = float(x) / W;
-                float mound = H * 0.79f - (std::sin(nx * PI) * 13.0f + std::sin(nx * 19.0f) * 3.2f) * sc;
-                for (int y = std::max(0, int(mound)); y < H; ++y) {
-                    float sparkle = std::sin(x * 1.7f + y * 2.9f + t * 6.0f);
-                    Color gc = lerp_col({0.42f, 0.25f, 0.04f}, {0.98f, 0.76f, 0.16f}, clampf(0.35f + 0.55f * sparkle, 0.0f, 1.0f));
-                    gc = lerp_col(gc, Color{0.18f, 0.65f, 0.55f} * (0.4f + 0.6f * std::max(0.0f, sparkle)), curse * 0.65f);
-                    cv.set_px(x, y, gc);
-                }
-            }
+            // AAA Multi-tier Treasure Mountains, Chest of Cortez, Artifacts, Jewels & Reflecting Lagoon!
+            draw_treasure_hoard(cv, sc, t, curse, torch_flick);
 
             // Before 30s: Spinning 3D Aztec Medallion! After 30s: transforms into Cursed Emerald Pirate Skull!
             if (t < 30.8f) {
