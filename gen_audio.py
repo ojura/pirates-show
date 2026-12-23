@@ -247,7 +247,7 @@ def sfx_kraken_chomp(vel=1.0, seed=101):
             w_len = min(int(0.018 * SR), n - idx)
             tw = np.arange(w_len) / SR
             impulses[idx:idx+w_len] += local_rng.standard_normal(w_len) * amp * np.exp(-tw * 180.0)
-    crunch = bandpass(impulses, 950, 4800, 2) * 2.2
+    crunch = bandpass(impulses, 820, 3800, 2) * 1.45
 
     # 4) Sloppy wet squelch (mid-high slap sweeping down into bubbly mid-low cavity)
     wn = local_rng.standard_normal(n)
@@ -499,9 +499,9 @@ add_stereo(bus_sfx, 59.8, sfx_kraken_roar(4.0, vel=1.05), pan=0.15)
 add_stereo(bus_sfx, 57.5, sfx_thunder(3.5, vel=0.95), pan=-0.35)
 
 # Wet barrel-snatch chomps & throat gulp locked to pirates_show.cpp (61.88s, 62.22s -> 62.50s detonation)
-add_stereo(bus_sfx, 61.88, sfx_kraken_chomp(vel=1.05, seed=101), pan=-0.12)
-add_stereo(bus_sfx, 62.22, sfx_kraken_chomp(vel=1.18, seed=102), pan=0.06)
-add_stereo(bus_sfx, 62.26, sfx_kraken_gulp(vel=1.15, seed=202),  pan=0.00)
+add_stereo(bus_sfx, 61.88, sfx_kraken_chomp(vel=0.72, seed=101), pan=-0.12)
+add_stereo(bus_sfx, 62.22, sfx_kraken_chomp(vel=0.82, seed=102), pan=0.06)
+add_stereo(bus_sfx, 62.26, sfx_kraken_gulp(vel=0.78, seed=202),  pan=0.00)
 
 add_stereo(bus_sfx, 62.5, sfx_cannon(vel=1.10), pan=-0.25)
 add_stereo(bus_sfx, 62.7, sfx_cannon(vel=1.05), pan=0.25)
