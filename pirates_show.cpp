@@ -1,0 +1,1907 @@
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+static constexpr float PI = 3.14159265358979323846f;
+static volatile sig_atomic_t g_quit = 0;
+static volatile sig_atomic_t g_resized = 0;
+static pid_t g_audio_pid = -1;
+
+static void handle_sig(int sig) {
+    if (sig == SIGWINCH) g_resized = 1;
+    else g_quit = 1;
+}
+
+static inline float clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+static inline float lerpf(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+static inline float smoothstep(float e0, float e1, float x) {
+    float t = clampf((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Fast deterministic RNG
+struct Rng {
+    uint32_t s;
+    explicit Rng(uint32_t seed = 171717u) : s(seed ? seed : 1u) {}
+    uint32_t next() {
+        uint32_t x = s;
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        return s = x;
+    }
+    float frand() { return (next() & 0xFFFFFFu) / float(0x1000000u); }
+    float range(float a, float b) { return a + (b - a) * frand(); }
+};
+
+struct Color {
+    float r, g, b;
+    Color(float r_=0, float g_=0, float b_=0) : r(r_), g(g_), b(b_) {}
+    Color operator+(const Color& o) const { return {r+o.r, g+o.g, b+o.b}; }
+    Color operator*(float k) const { return {r*k, g*k, b*k}; }
+};
+
+static inline Color lerp_col(const Color& a, const Color& b, float t) {
+    t = clampf(t, 0.0f, 1.0f);
+    return {a.r + (b.r - a.r)*t, a.g + (b.g - a.g)*t, a.b + (b.b - a.b)*t};
+}
+
+// Framebuffer in virtual half-block pixels (W x H)
+struct Canvas {
+    int W = 160;
+    int H = 90;
+    std::vector<float> r, g, b;
+
+    void resize(int w, int h) {
+        W = std::max(40, w);
+        H = std::max(24, h);
+        size_t n = size_t(W) * size_t(H);
+        r.assign(n, 0.0f);
+        g.assign(n, 0.0f);
+        b.assign(n, 0.0f);
+    }
+
+    void clear(const Color& c = {0,0,0}) {
+        std::fill(r.begin(), r.end(), c.r);
+        std::fill(g.begin(), g.end(), c.g);
+        std::fill(b.begin(), b.end(), c.b);
+    }
+
+    inline void set_px(int x, int y, const Color& c) {
+        if ((unsigned)x >= (unsigned)W || (unsigned)y >= (unsigned)H) return;
+        size_t i = size_t(y) * W + x;
+        r[i] = c.r; g[i] = c.g; b[i] = c.b;
+    }
+
+    inline void blend_px(int x, int y, const Color& c, float a) {
+        if (a <= 0.001f || (unsigned)x >= (unsigned)W || (unsigned)y >= (unsigned)H) return;
+        if (a >= 0.999f) { set_px(x, y, c); return; }
+        size_t i = size_t(y) * W + x;
+        float inv = 1.0f - a;
+        r[i] = r[i] * inv + c.r * a;
+        g[i] = g[i] * inv + c.g * a;
+        b[i] = b[i] * inv + c.b * a;
+    }
+
+    inline void add_px(int x, int y, const Color& c, float a = 1.0f) {
+        if (a <= 0.001f || (unsigned)x >= (unsigned)W || (unsigned)y >= (unsigned)H) return;
+        size_t i = size_t(y) * W + x;
+        r[i] += c.r * a;
+        g[i] += c.g * a;
+        b[i] += c.b * a;
+    }
+
+    void fill_circle(float cx, float cy, float rad, const Color& c, float alpha = 1.0f, bool additive = false) {
+        int x0 = std::max(0, int(std::floor(cx - rad - 1)));
+        int x1 = std::min(W - 1, int(std::ceil(cx + rad + 1)));
+        int y0 = std::max(0, int(std::floor(cy - rad - 1)));
+        int y1 = std::min(H - 1, int(std::ceil(cy + rad + 1)));
+        for (int y = y0; y <= y1; ++y) {
+            float dy = y + 0.5f - cy;
+            for (int x = x0; x <= x1; ++x) {
+                float dx = x + 0.5f - cx;
+                float d = std::sqrt(dx*dx + dy*dy);
+                float cov = clampf(rad - d + 0.6f, 0.0f, 1.0f);
+                if (cov > 0.0f) {
+                    if (additive) add_px(x, y, c, alpha * cov);
+                    else blend_px(x, y, c, alpha * cov);
+                }
+            }
+        }
+    }
+
+    void glow_circle(float cx, float cy, float rad, const Color& c, float intensity = 1.0f) {
+        int x0 = std::max(0, int(std::floor(cx - rad)));
+        int x1 = std::min(W - 1, int(std::ceil(cx + rad)));
+        int y0 = std::max(0, int(std::floor(cy - rad)));
+        int y1 = std::min(H - 1, int(std::ceil(cy + rad)));
+        float inv_r = 1.0f / std::max(rad, 0.001f);
+        for (int y = y0; y <= y1; ++y) {
+            float dy = (y + 0.5f - cy) * inv_r;
+            for (int x = x0; x <= x1; ++x) {
+                float dx = (x + 0.5f - cx) * inv_r;
+                float d2 = dx*dx + dy*dy;
+                if (d2 < 1.0f) {
+                    float fall = (1.0f - d2);
+                    fall = fall * fall;
+                    add_px(x, y, c, fall * intensity);
+                }
+            }
+        }
+    }
+
+    void draw_ring(float cx, float cy, float rad, float thick, const Color& c, float alpha = 1.0f, bool additive = true) {
+        float outer = rad + thick;
+        int x0 = std::max(0, int(std::floor(cx - outer - 1)));
+        int x1 = std::min(W - 1, int(std::ceil(cx + outer + 1)));
+        int y0 = std::max(0, int(std::floor(cy - outer - 1)));
+        int y1 = std::min(H - 1, int(std::ceil(cy + outer + 1)));
+        for (int y = y0; y <= y1; ++y) {
+            float dy = y + 0.5f - cy;
+            for (int x = x0; x <= x1; ++x) {
+                float dx = x + 0.5f - cx;
+                float d = std::fabs(std::sqrt(dx*dx + dy*dy) - rad);
+                float cov = clampf(1.0f - d / std::max(thick, 0.5f), 0.0f, 1.0f);
+                if (cov > 0.0f) {
+                    if (additive) add_px(x, y, c, alpha * cov);
+                    else blend_px(x, y, c, alpha * cov);
+                }
+            }
+        }
+    }
+
+    void draw_thick_line(float x0, float y0, float x1, float y1, float thick, const Color& c, float alpha = 1.0f, bool additive = false) {
+        float minx = std::min(x0, x1) - thick - 1;
+        float maxx = std::max(x0, x1) + thick + 1;
+        float miny = std::min(y0, y1) - thick - 1;
+        float maxy = std::max(y0, y1) + thick + 1;
+        int ix0 = std::max(0, int(std::floor(minx)));
+        int ix1 = std::min(W - 1, int(std::ceil(maxx)));
+        int iy0 = std::max(0, int(std::floor(miny)));
+        int iy1 = std::min(H - 1, int(std::ceil(maxy)));
+        float dx = x1 - x0, dy = y1 - y0;
+        float len2 = dx*dx + dy*dy;
+        for (int y = iy0; y <= iy1; ++y) {
+            for (int x = ix0; x <= ix1; ++x) {
+                float px = x + 0.5f - x0, py = y + 0.5f - y0;
+                float t = len2 > 1e-6f ? clampf((px*dx + py*dy) / len2, 0.0f, 1.0f) : 0.0f;
+                float cx = px - dx * t, cy = py - dy * t;
+                float d = std::sqrt(cx*cx + cy*cy);
+                float cov = clampf(thick * 0.5f - d + 0.65f, 0.0f, 1.0f);
+                if (cov > 0.0f) {
+                    if (additive) add_px(x, y, c, alpha * cov);
+                    else blend_px(x, y, c, alpha * cov);
+                }
+            }
+        }
+    }
+
+    void fill_poly(const std::vector<std::pair<float,float>>& pts, const Color& c, float alpha = 1.0f) {
+        if (pts.size() < 3) return;
+        float miny = pts[0].second, maxy = pts[0].second;
+        for (auto& p : pts) { miny = std::min(miny, p.second); maxy = std::max(maxy, p.second); }
+        int iy0 = std::max(0, int(std::floor(miny)));
+        int iy1 = std::min(H - 1, int(std::ceil(maxy)));
+        std::vector<float> nodes;
+        nodes.reserve(pts.size());
+        for (int y = iy0; y <= iy1; ++y) {
+            float fy = y + 0.5f;
+            nodes.clear();
+            size_t j = pts.size() - 1;
+            for (size_t i = 0; i < pts.size(); ++i) {
+                float yi = pts[i].second, yj = pts[j].second;
+                if ((yi < fy && yj >= fy) || (yj < fy && yi >= fy)) {
+                    float xi = pts[i].first, xj = pts[j].first;
+                    nodes.push_back(xi + (fy - yi) / (yj - yi) * (xj - xi));
+                }
+                j = i;
+            }
+            std::sort(nodes.begin(), nodes.end());
+            for (size_t k = 0; k + 1 < nodes.size(); k += 2) {
+                int x0 = std::max(0, int(std::ceil(nodes[k] - 0.5f)));
+                int x1 = std::min(W - 1, int(std::floor(nodes[k+1] - 0.5f)));
+                for (int x = x0; x <= x1; ++x) blend_px(x, y, c, alpha);
+            }
+        }
+    }
+};
+
+// 5x7 crisp bitmap font
+static const uint8_t* get_glyph(char ch) {
+    static const uint8_t BLANK[7] = {0,0,0,0,0,0,0};
+    struct Entry { char c; uint8_t rows[7]; };
+    static const Entry FONT[] = {
+        {'A', {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}},
+        {'B', {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}},
+        {'C', {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}},
+        {'D', {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}},
+        {'E', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}},
+        {'F', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}},
+        {'G', {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}},
+        {'H', {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}},
+        {'I', {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}},
+        {'J', {0x07,0x02,0x02,0x02,0x12,0x12,0x0C}},
+        {'K', {0x11,0x12,0x14,0x18,0x14,0x12,0x11}},
+        {'L', {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}},
+        {'M', {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}},
+        {'N', {0x11,0x19,0x15,0x13,0x11,0x11,0x11}},
+        {'O', {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}},
+        {'P', {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}},
+        {'Q', {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}},
+        {'R', {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}},
+        {'S', {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}},
+        {'T', {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}},
+        {'U', {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}},
+        {'V', {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}},
+        {'W', {0x11,0x11,0x11,0x15,0x15,0x1B,0x11}},
+        {'X', {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}},
+        {'Y', {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}},
+        {'Z', {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}},
+        {'0', {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}},
+        {'1', {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}},
+        {'2', {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F}},
+        {'3', {0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E}},
+        {'4', {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}},
+        {'5', {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}},
+        {'6', {0x0E,0x10,0x1E,0x11,0x11,0x11,0x0E}},
+        {'7', {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}},
+        {'8', {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}},
+        {'9', {0x0E,0x11,0x11,0x0F,0x01,0x01,0x0E}},
+        {'!', {0x04,0x04,0x04,0x04,0x04,0x00,0x04}},
+        {'.', {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}},
+        {',', {0x00,0x00,0x00,0x00,0x04,0x04,0x08}},
+        {'\'',{0x04,0x04,0x08,0x00,0x00,0x00,0x00}},
+        {':', {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}},
+        {'-', {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}},
+        {'+', {0x00,0x04,0x04,0x1F,0x04,0x04,0x00}},
+        {'/', {0x01,0x02,0x02,0x04,0x08,0x08,0x10}},
+        {'&', {0x0C,0x12,0x14,0x08,0x15,0x12,0x0D}},
+        {'?', {0x0E,0x11,0x01,0x06,0x04,0x00,0x04}},
+    };
+    if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
+    for (const auto& e : FONT) if (e.c == ch) return e.rows;
+    return BLANK;
+}
+
+static void draw_text_centered(Canvas& cv, const std::string& text, float cy, int scale,
+                               const Color& top_col, const Color& bot_col, float alpha = 1.0f) {
+    if (alpha <= 0.01f || text.empty()) return;
+    int char_w = 6 * scale;
+    int total_w = int(text.size()) * char_w - scale;
+    int x0 = int(cv.W * 0.5f - total_w * 0.5f);
+    int y0 = int(cy - 3.5f * scale);
+    // Dark outline/shadow for razor readability
+    for (size_t idx = 0; idx < text.size(); ++idx) {
+        const uint8_t* g = get_glyph(text[idx]);
+        int gx = x0 + int(idx) * char_w;
+        for (int r = 0; r < 7; ++r) {
+            uint8_t row = g[r];
+            if (!row) continue;
+            for (int c = 0; c < 5; ++c) {
+                if (row & (1 << (4 - c))) {
+                    for (int sy = 0; sy < scale; ++sy) {
+                        for (int sx = 0; sx < scale; ++sx) {
+                            int px = gx + c*scale + sx;
+                            int py = y0 + r*scale + sy;
+                            cv.blend_px(px + 1, py + 1, {0.0f, 0.0f, 0.02f}, alpha * 0.85f);
+                            cv.blend_px(px - 1, py,     {0.0f, 0.0f, 0.02f}, alpha * 0.45f);
+                            cv.blend_px(px + 1, py,     {0.0f, 0.0f, 0.02f}, alpha * 0.45f);
+                            cv.blend_px(px,     py - 1, {0.0f, 0.0f, 0.02f}, alpha * 0.45f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Foreground gradient
+    for (size_t idx = 0; idx < text.size(); ++idx) {
+        const uint8_t* g = get_glyph(text[idx]);
+        int gx = x0 + int(idx) * char_w;
+        for (int r = 0; r < 7; ++r) {
+            uint8_t row = g[r];
+            if (!row) continue;
+            float frac = r / 6.0f;
+            Color col = lerp_col(top_col, bot_col, frac);
+            for (int c = 0; c < 5; ++c) {
+                if (row & (1 << (4 - c))) {
+                    for (int sy = 0; sy < scale; ++sy) {
+                        for (int sx = 0; sx < scale; ++sx) {
+                            cv.blend_px(gx + c*scale + sx, y0 + r*scale + sy, col, alpha);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Audio Analyzer loading soundtrack.wav for live spectrum & beat energy!
+struct AudioAnalyzer {
+    std::vector<float> mono;
+    int sr = 44100;
+    bool loaded = false;
+
+    void load(const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return;
+        f.seekg(44); // standard PCM WAV header
+        std::vector<int16_t> raw(44100 * 86 * 2);
+        f.read(reinterpret_cast<char*>(raw.data()), raw.size() * sizeof(int16_t));
+        size_t got = size_t(f.gcount()) / sizeof(int16_t);
+        size_t frames = got / 2;
+        mono.resize(frames);
+        for (size_t i = 0; i < frames; ++i) {
+            mono[i] = 0.5f * (raw[2*i] + raw[2*i+1]) / 32768.0f;
+        }
+        loaded = !mono.empty();
+    }
+
+    // Compute 24 frequency bands + bass energy at time t using lightweight DFT bins
+    void sample(float t, std::array<float, 24>& bands, float& bass, float& rms) const {
+        bands.fill(0.0f);
+        bass = 0.0f;
+        rms = 0.0f;
+        if (!loaded) return;
+        int center = int(t * sr);
+        const int WIN = 512;
+        if (center < WIN || center + WIN >= int(mono.size())) return;
+        float sum2 = 0.0f;
+        for (int i = 0; i < WIN; ++i) {
+            float v = mono[center - WIN/2 + i];
+            sum2 += v * v;
+        }
+        rms = std::sqrt(sum2 / WIN);
+
+        // 24 log-spaced center frequencies from 55 Hz to 5500 Hz
+        static constexpr float FREQS[24] = {
+            55, 72, 92, 118, 150, 190, 240, 300,
+            375, 470, 585, 725, 900, 1100, 1360, 1680,
+            2050, 2500, 3050, 3650, 4300, 5000, 5800, 6800
+        };
+        const int STEP = 2; // subsample for extreme speed
+        for (int b = 0; b < 24; ++b) {
+            float w = 2.0f * PI * FREQS[b] / float(sr);
+            float re = 0.0f, im = 0.0f;
+            for (int i = 0; i < WIN; i += STEP) {
+                float win = 0.5f - 0.5f * std::cos(2.0f * PI * i / float(WIN));
+                float v = mono[center - WIN/2 + i] * win;
+                float ang = w * i;
+                re += v * std::cos(ang);
+                im += v * std::sin(ang);
+            }
+            float mag = std::sqrt(re*re + im*im) / (WIN / float(STEP) * 0.35f);
+            bands[b] = clampf(std::pow(mag * 2.8f, 0.72f), 0.0f, 1.0f);
+        }
+        bass = clampf((bands[0] + bands[1] + bands[2] + bands[3]) * 0.30f, 0.0f, 1.0f);
+    }
+};
+
+// Particle System
+struct Particle {
+    float x, y, vx, vy;
+    float life, max_life;
+    float size;
+    Color col;
+    bool additive;
+    float gravity;
+};
+
+struct ParticleSystem {
+    std::vector<Particle> ps;
+    Rng rng;
+    ParticleSystem() : rng(777123u) { ps.reserve(2500); }
+
+    void spawn(float x, float y, float vx, float vy, float life, float sz, const Color& c, bool add = true, float grav = 0.0f) {
+        if (ps.size() >= 2400) return;
+        ps.push_back({x, y, vx, vy, life, life, sz, c, add, grav});
+    }
+
+    void explode(float x, float y, int count, float speed, const Color& c1, const Color& c2, float grav = 28.0f) {
+        for (int i = 0; i < count; ++i) {
+            float a = rng.range(0.0f, 2.0f * PI);
+            float sp = speed * rng.range(0.25f, 1.25f);
+            Color c = lerp_col(c1, c2, rng.frand());
+            spawn(x, y, std::cos(a)*sp, std::sin(a)*sp - speed*0.25f, rng.range(0.35f, 1.15f), rng.range(0.8f, 2.6f), c, true, grav);
+        }
+    }
+
+    void splash(float x, float y, int count, float power) {
+        for (int i = 0; i < count; ++i) {
+            float vx = rng.range(-power*0.45f, power*0.45f);
+            float vy = -rng.range(power*0.55f, power*1.35f);
+            Color c = lerp_col({0.55f, 0.82f, 0.95f}, {0.95f, 0.98f, 1.0f}, rng.frand());
+            spawn(x + rng.range(-2.0f, 2.0f), y, vx, vy, rng.range(0.55f, 1.3f), rng.range(0.8f, 1.8f), c, false, 68.0f);
+        }
+    }
+
+    void update_and_draw(Canvas& cv, float dt) {
+        size_t w = 0;
+        for (size_t i = 0; i < ps.size(); ++i) {
+            Particle& p = ps[i];
+            p.life -= dt;
+            if (p.life <= 0.0f) continue;
+            p.vy += p.gravity * dt;
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            float f = p.life / p.max_life;
+            float rad = p.size * (0.4f + 0.6f * f);
+            if (rad <= 1.0f) {
+                if (p.additive) cv.add_px(int(p.x), int(p.y), p.col, f);
+                else cv.blend_px(int(p.x), int(p.y), p.col, f * 0.85f);
+            } else {
+                cv.fill_circle(p.x, p.y, rad, p.col, f * (p.additive ? 0.85f : 0.75f), p.additive);
+            }
+            ps[w++] = p;
+        }
+        ps.resize(w);
+    }
+};
+
+// Procedural Ocean wave height
+static float wave_y(float x, float t, float base_y, float amp, float storm) {
+    float k1 = 0.032f, k2 = 0.075f, k3 = 0.145f;
+    float w1 = std::sin(x * k1 + t * (2.4f + storm * 1.4f));
+    float w2 = std::sin(x * k2 - t * (3.6f + storm * 1.8f) + 1.3f) * 0.45f;
+    float w3 = std::sin(x * k3 + t * 5.2f + 2.7f) * 0.22f * storm;
+    return base_y + (w1 + w2 + w3) * amp;
+}
+
+// Draw Lightning Bolt
+static void draw_lightning(Canvas& cv, float x0, float y0, float x1, float y1, uint32_t seed, float intensity, int depth = 0) {
+    if (intensity <= 0.05f || depth > 2) return;
+    Rng rng(seed);
+    int segs = depth == 0 ? 12 : 6;
+    float px = x0, py = y0;
+    for (int i = 1; i <= segs; ++i) {
+        float frac = float(i) / segs;
+        float nx = lerpf(x0, x1, frac) + (i < segs ? rng.range(-12.0f, 12.0f) / (depth + 1) : 0.0f);
+        float ny = lerpf(y0, y1, frac) + (i < segs ? rng.range(-3.0f, 3.0f) : 0.0f);
+        cv.draw_thick_line(px, py, nx, ny, depth == 0 ? 3.4f : 1.8f, {0.35f, 0.65f, 1.0f}, intensity * 0.45f, true);
+        cv.draw_thick_line(px, py, nx, ny, depth == 0 ? 1.3f : 0.8f, {0.92f, 0.97f, 1.0f}, intensity * 0.95f, true);
+        if (depth < 2 && i > 1 && i < segs - 1 && rng.frand() < 0.36f) {
+            float bx = nx + rng.range(-22.0f, 22.0f);
+            float by = ny + rng.range(10.0f, 28.0f);
+            draw_lightning(cv, nx, ny, bx, by, seed * 31u + uint32_t(i * 97), intensity * 0.62f, depth + 1);
+        }
+        px = nx; py = ny;
+    }
+}
+
+// Draw High-Detail Pirate Galleon (Black Pearl or Flying Dutchman or Silhouette)
+enum ShipStyle { SHIP_PEARL, SHIP_DUTCHMAN, SHIP_SILHOUETTE };
+
+static void draw_galleon(Canvas& cv, float cx, float cy, float sc, float pitch, float dir,
+                         ShipStyle style, float t, float lightning_boost = 0.0f) {
+    float cs = std::cos(pitch), sn = std::sin(pitch);
+    auto xf = [&](float lx, float ly) -> std::pair<float,float> {
+        float rx = lx * dir * sc;
+        float ry = ly * sc;
+        return {cx + rx * cs - ry * sn, cy + rx * sn + ry * cs};
+    };
+
+    Color hull_dark, hull_mid, trim_col, sail_col, sail_hi, lantern_col;
+    if (style == SHIP_PEARL) {
+        hull_dark   = {0.07f + lightning_boost*0.18f, 0.06f + lightning_boost*0.20f, 0.08f + lightning_boost*0.24f};
+        hull_mid    = {0.15f + lightning_boost*0.22f, 0.12f + lightning_boost*0.22f, 0.14f + lightning_boost*0.28f};
+        trim_col    = {0.72f, 0.54f, 0.18f};
+        sail_col    = {0.11f + lightning_boost*0.25f, 0.11f + lightning_boost*0.28f, 0.15f + lightning_boost*0.35f};
+        sail_hi     = {0.22f + lightning_boost*0.35f, 0.23f + lightning_boost*0.38f, 0.30f + lightning_boost*0.45f};
+        lantern_col = {1.0f, 0.72f, 0.22f};
+    } else if (style == SHIP_DUTCHMAN) {
+        hull_dark   = {0.06f + lightning_boost*0.15f, 0.12f + lightning_boost*0.22f, 0.11f + lightning_boost*0.20f};
+        hull_mid    = {0.11f + lightning_boost*0.18f, 0.22f + lightning_boost*0.25f, 0.19f + lightning_boost*0.22f};
+        trim_col    = {0.25f, 0.78f, 0.62f};
+        sail_col    = {0.10f + lightning_boost*0.20f, 0.20f + lightning_boost*0.28f, 0.18f + lightning_boost*0.25f};
+        sail_hi     = {0.20f + lightning_boost*0.30f, 0.38f + lightning_boost*0.38f, 0.34f + lightning_boost*0.32f};
+        lantern_col = {0.22f, 1.0f, 0.75f};
+    } else { // Silhouette
+        hull_dark   = {0.05f, 0.03f, 0.07f};
+        hull_mid    = {0.09f, 0.05f, 0.10f};
+        trim_col    = {0.35f, 0.22f, 0.12f};
+        sail_col    = {0.06f, 0.04f, 0.09f};
+        sail_hi     = {0.18f, 0.10f, 0.14f};
+        lantern_col = {1.0f, 0.80f, 0.35f};
+    }
+
+    // Rigging shrouds (background)
+    float mast_x[3] = {-13.0f, 0.0f, 12.5f};
+    float mast_h[3] = {29.0f, 38.0f, 26.0f};
+    for (int m = 0; m < 3; ++m) {
+        auto top = xf(mast_x[m], -mast_h[m]);
+        auto b1  = xf(mast_x[m] - 5.0f, -4.0f);
+        auto b2  = xf(mast_x[m] + 5.0f, -4.0f);
+        cv.draw_thick_line(top.first, top.second, b1.first, b1.second, 0.7f, hull_mid, 0.65f);
+        cv.draw_thick_line(top.first, top.second, b2.first, b2.second, 0.7f, hull_mid, 0.65f);
+    }
+    // Stays between masts & bowsprit
+    {
+        auto btip = xf(33.0f, -15.0f);
+        auto m0 = xf(mast_x[2], -mast_h[2]);
+        auto m1 = xf(mast_x[1], -mast_h[1]);
+        auto m2 = xf(mast_x[0], -mast_h[0]);
+        cv.draw_thick_line(btip.first, btip.second, m0.first, m0.second, 0.8f, hull_mid, 0.7f);
+        cv.draw_thick_line(m0.first, m0.second, m1.first, m1.second, 0.8f, hull_mid, 0.7f);
+        cv.draw_thick_line(m1.first, m1.second, m2.first, m2.second, 0.8f, hull_mid, 0.7f);
+    }
+
+    // Jib sails (triangular foresails)
+    for (int j = 0; j < 2; ++j) {
+        float off = j * 5.0f;
+        float bill = std::sin(t * 4.5f + j) * 1.4f;
+        std::vector<std::pair<float,float>> jib = {
+            xf(13.0f, -24.0f + off*0.6f),
+            xf(28.5f - off, -13.0f + off*0.2f),
+            xf(20.0f - off*0.6f + bill, -11.0f + off*0.3f)
+        };
+        cv.fill_poly(jib, sail_col, 0.94f);
+    }
+
+    // 3 Masts & Billowing Square Sails
+    for (int m = 0; m < 3; ++m) {
+        float mx = mast_x[m];
+        float mh = mast_h[m];
+        auto bot = xf(mx, -3.0f);
+        auto top = xf(mx, -mh - 3.0f);
+        cv.draw_thick_line(bot.first, bot.second, top.first, top.second, std::max(1.2f, 1.6f * sc), hull_mid, 1.0f);
+
+        // Two tiers of sails per mast
+        for (int tier = 0; tier < 2; ++tier) {
+            float y_top = (tier == 0) ? (-mh + 2.0f) : (-mh * 0.56f);
+            float y_bot = (tier == 0) ? (-mh * 0.58f) : (-9.0f);
+            float sw    = (tier == 0) ? (m == 1 ? 6.8f : 5.2f) : (m == 1 ? 9.0f : 7.0f);
+            float billow = 3.2f + 1.3f * std::sin(t * 3.8f + m * 1.1f + tier * 0.7f);
+            // Curved billowing sail polygon
+            std::vector<std::pair<float,float>> poly = {
+                xf(mx - sw*0.55f, y_top),
+                xf(mx + sw*0.55f, y_top),
+                xf(mx + sw*0.68f + billow, (y_top + y_bot) * 0.5f),
+                xf(mx + sw*0.55f + billow*0.45f, y_bot),
+                xf(mx - sw*0.55f + billow*0.25f, y_bot),
+                xf(mx - sw*0.42f + billow*0.65f, (y_top + y_bot) * 0.5f)
+            };
+            cv.fill_poly(poly, sail_col, 0.96f);
+            // Highlight edge on windward curve
+            auto h0 = xf(mx + sw*0.55f, y_top);
+            auto h1 = xf(mx + sw*0.68f + billow, (y_top + y_bot) * 0.5f);
+            auto h2 = xf(mx + sw*0.55f + billow*0.45f, y_bot);
+            cv.draw_thick_line(h0.first, h0.second, h1.first, h1.second, 1.1f * sc, sail_hi, 0.85f);
+            cv.draw_thick_line(h1.first, h1.second, h2.first, h2.second, 1.1f * sc, sail_hi, 0.85f);
+
+            // Yardarm
+            auto yl = xf(mx - sw*0.65f, y_top);
+            auto yr = xf(mx + sw*0.65f, y_top);
+            cv.draw_thick_line(yl.first, yl.second, yr.first, yr.second, 1.1f * sc, hull_dark, 1.0f);
+        }
+    }
+
+    // Waving Jolly Roger flag on Mainmast!
+    {
+        float fx = mast_x[1], fy = -mast_h[1] - 3.0f;
+        float w1 = std::sin(t * 7.5f) * 1.4f;
+        float w2 = std::sin(t * 7.5f - 1.6f) * 2.0f;
+        std::vector<std::pair<float,float>> flag = {
+            xf(fx, fy),
+            xf(fx - 4.0f, fy + w1*0.6f),
+            xf(fx - 8.5f, fy + w2),
+            xf(fx - 8.5f, fy + 4.2f + w2),
+            xf(fx - 4.0f, fy + 4.2f + w1*0.6f),
+            xf(fx, fy + 4.2f)
+        };
+        cv.fill_poly(flag, style == SHIP_DUTCHMAN ? Color{0.05f,0.18f,0.15f} : Color{0.04f,0.04f,0.06f}, 0.98f);
+        // Tiny white skull emblem on flag
+        auto sk = xf(fx - 4.2f, fy + 2.1f + w1*0.5f);
+        cv.fill_circle(sk.first, sk.second, std::max(0.8f, 1.1f * sc),
+                       style == SHIP_DUTCHMAN ? Color{0.4f, 1.0f, 0.8f} : Color{0.92f, 0.92f, 0.95f}, 0.95f);
+    }
+
+    // Bowsprit spar
+    {
+        auto b0 = xf(16.0f, -6.5f);
+        auto b1 = xf(33.5f, -15.5f);
+        cv.draw_thick_line(b0.first, b0.second, b1.first, b1.second, std::max(1.3f, 1.7f * sc), hull_mid, 1.0f);
+    }
+
+    // Hull polygon (stern castle + midship + dramatic swept prow)
+    std::vector<std::pair<float,float>> hull = {
+        xf(-24.0f, -13.0f), // stern castle top back
+        xf(-14.5f, -11.5f), // poop deck drop
+        xf(-13.5f,  -7.5f), // waist
+        xf( 13.0f,  -7.5f), // forecastle
+        xf( 22.5f, -10.5f), // figurehead prow
+        xf( 20.0f,  -3.0f), // bow waterline
+        xf( 14.5f,   3.5f), // keel front
+        xf(-16.5f,   3.5f), // keel rear
+        xf(-22.5f,  -2.5f), // stern bottom
+    };
+    cv.fill_poly(hull, hull_dark, 1.0f);
+
+    // Upper hull plank highlight + Gold / Teal trim stripe
+    auto t0 = xf(-23.0f, -9.0f), t1 = xf(-13.5f, -6.2f), t2 = xf(14.5f, -6.2f), t3 = xf(21.2f, -8.8f);
+    cv.draw_thick_line(t0.first, t0.second, t1.first, t1.second, std::max(0.9f, 1.1f * sc), trim_col, 0.9f);
+    cv.draw_thick_line(t1.first, t1.second, t2.first, t2.second, std::max(0.9f, 1.1f * sc), trim_col, 0.9f);
+    cv.draw_thick_line(t2.first, t2.second, t3.first, t3.second, std::max(0.9f, 1.1f * sc), trim_col, 0.9f);
+
+    // Gunports along broadside
+    for (int gp = -10; gp <= 10; gp += 4) {
+        auto p = xf(float(gp), -2.5f);
+        cv.fill_circle(p.first, p.second, std::max(0.7f, 0.85f * sc), {0.02f, 0.02f, 0.03f}, 0.95f);
+    }
+
+    // Glowing stern cabin lantern windows + warm halo
+    float flick = 0.85f + 0.15f * std::sin(t * 14.0f + cx);
+    for (int w = 0; w < 3; ++w) {
+        auto lp = xf(-21.5f + w * 2.2f, -9.8f + w * 0.25f);
+        cv.fill_circle(lp.first, lp.second, std::max(0.8f, 1.0f * sc), lantern_col * flick, 1.0f);
+        cv.glow_circle(lp.first, lp.second, 4.5f * sc, lantern_col, 0.35f * flick);
+    }
+    // Stern taffrail lantern
+    auto sl = xf(-24.8f, -14.5f);
+    cv.fill_circle(sl.first, sl.second, std::max(0.9f, 1.1f * sc), lantern_col, 1.0f);
+    cv.glow_circle(sl.first, sl.second, 6.5f * sc, lantern_col, 0.45f * flick);
+}
+
+// 3D Rotating Enchanted Golden Compass (Act 1)
+static void draw_3d_compass(Canvas& cv, float cx, float cy, float R, float t, float alpha) {
+    if (alpha <= 0.01f) return;
+    float tilt = 0.32f * std::sin(t * 1.1f);
+    float yaw  = 0.45f * std::sin(t * 0.85f);
+    float ct = std::cos(tilt), st = std::sin(tilt);
+    float cyw = std::cos(yaw), syw = std::sin(yaw);
+
+    auto proj = [&](float x, float y, float z) -> std::pair<float,float> {
+        float x1 = x * cyw + z * syw;
+        float z1 = -x * syw + z * cyw;
+        float y2 = y * ct - z1 * st;
+        float z2 = y * st + z1 * ct;
+        float p = 2.8f / (2.8f + z2 * 0.45f);
+        return {cx + x1 * R * p, cy + y2 * R * p};
+    };
+
+    // Ambient golden aura
+    cv.glow_circle(cx, cy, R * 1.75f, {0.95f, 0.65f, 0.15f}, 0.28f * alpha);
+
+    // Dark obsidian compass face
+    int x0 = std::max(0, int(cx - R*1.15f)), x1 = std::min(cv.W-1, int(cx + R*1.15f));
+    int y0 = std::max(0, int(cy - R*1.15f)), y1 = std::min(cv.H-1, int(cy + R*1.15f));
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            float dx = (x + 0.5f - cx) / R;
+            float dy = (y + 0.5f - cy) / (R * std::max(0.5f, ct));
+            float d = std::sqrt(dx*dx + dy*dy);
+            if (d < 1.0f) {
+                if (d > 0.86f) {
+                    // Brass bezel with metallic specular
+                    float ang = std::atan2(dy, dx);
+                    float spec = 0.55f + 0.45f * std::cos(ang + 0.8f - t * 0.7f);
+                    Color brass = lerp_col({0.48f, 0.32f, 0.08f}, {1.0f, 0.88f, 0.42f}, spec);
+                    cv.blend_px(x, y, brass, alpha);
+                } else {
+                    // Compass dial with subtle radial rings
+                    float sheen = std::exp(-((dx + 0.25f)*(dx + 0.25f) + (dy + 0.25f)*(dy + 0.25f)) * 3.5f);
+                    Color dial = Color{0.05f, 0.07f, 0.12f} + Color{0.25f, 0.35f, 0.45f} * (sheen * 0.5f);
+                    cv.blend_px(x, y, dial, alpha * 0.92f);
+                }
+            }
+        }
+    }
+
+    // 3D Outer rotating gimbal ring
+    const int SEG = 72;
+    for (int i = 0; i < SEG; ++i) {
+        float a0 = 2.0f * PI * i / SEG;
+        float a1 = 2.0f * PI * (i + 1) / SEG;
+        float g_ang = t * 1.4f;
+        auto ring_pt = [&](float a) {
+            float rx = std::cos(a) * 1.18f;
+            float ry = std::sin(a) * 1.18f * std::cos(g_ang);
+            float rz = std::sin(a) * 1.18f * std::sin(g_ang);
+            return proj(rx, ry, rz);
+        };
+        auto p0 = ring_pt(a0), p1 = ring_pt(a1);
+        float bright = 0.65f + 0.35f * std::sin(a0 + t * 2.0f);
+        cv.draw_thick_line(p0.first, p0.second, p1.first, p1.second, 1.5f,
+                           Color{1.0f, 0.80f, 0.28f} * bright, alpha * 0.9f, false);
+    }
+
+    // 8-point Compass Rose star
+    for (int k = 0; k < 8; ++k) {
+        float a = k * PI / 4.0f + 0.15f * std::sin(t * 0.5f);
+        float len = (k % 2 == 0) ? 0.80f : 0.52f;
+        auto p_tip = proj(std::cos(a)*len, std::sin(a)*len, 0.0f);
+        auto p_c   = proj(0, 0, 0);
+        Color col = (k % 2 == 0) ? Color{0.95f, 0.78f, 0.30f} : Color{0.55f, 0.44f, 0.18f};
+        cv.draw_thick_line(p_c.first, p_c.second, p_tip.first, p_tip.second, (k%2==0)?1.8f:1.1f, col, alpha);
+    }
+
+    // Enchanted wobbling needle that seeks what your heart desires most!
+    float needle_a = (t < 4.5f)
+        ? (t * 4.2f + std::sin(t * 7.0f) * 0.8f)
+        : (-PI * 0.5f + std::exp(-(t - 4.5f) * 1.4f) * std::sin((t - 4.5f) * 11.0f) * 1.8f);
+    auto n_tip  = proj(std::cos(needle_a)*0.76f, std::sin(needle_a)*0.76f, -0.05f);
+    auto n_tail = proj(-std::cos(needle_a)*0.55f, -std::sin(needle_a)*0.55f, -0.05f);
+    auto n_c    = proj(0, 0, -0.05f);
+    cv.draw_thick_line(n_c.first, n_c.second, n_tip.first, n_tip.second, 2.4f, {1.0f, 0.22f, 0.15f}, alpha);
+    cv.draw_thick_line(n_c.first, n_c.second, n_tail.first, n_tail.second, 2.0f, {0.82f, 0.86f, 0.92f}, alpha);
+    cv.glow_circle(n_tip.first, n_tip.second, 4.5f, {1.0f, 0.55f, 0.15f}, 0.75f * alpha);
+    cv.fill_circle(n_c.first, n_c.second, 2.3f, {1.0f, 0.90f, 0.45f}, alpha);
+}
+
+// Procedural SDF Pirate Skull & Crossbones (Razor-sharp at any resolution!)
+static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
+                             bool cursed_emerald, float alpha) {
+    if (alpha <= 0.01f) return;
+
+    // Crossed Cutlasses behind skull
+    for (int side = -1; side <= 1; side += 2) {
+        float ang = side * 0.62f;
+        float ca = std::cos(ang), sa = std::sin(ang);
+        auto pt = [&](float u, float v) -> std::pair<float,float> {
+            return {cx + (u*ca - v*sa)*sc, cy + 4.5f*sc + (u*sa + v*ca)*sc};
+        };
+        // Curved steel blade
+        std::vector<std::pair<float,float>> blade = {
+            pt(-24.0f, -1.6f), pt(18.0f, -2.0f), pt(26.5f, 0.0f),
+            pt(19.0f,  2.1f),  pt(-24.0f, 1.4f)
+        };
+        Color steel = cursed_emerald ? Color{0.42f, 0.72f, 0.70f} : Color{0.78f, 0.82f, 0.88f};
+        cv.fill_poly(blade, steel, alpha * 0.95f);
+        auto b0 = pt(-23.0f, -1.0f), b1 = pt(24.0f, -0.5f);
+        cv.draw_thick_line(b0.first, b0.second, b1.first, b1.second, 1.1f * sc, {0.98f, 0.99f, 1.0f}, alpha * 0.75f);
+        // Brass guard & pommel
+        auto g0 = pt(-22.0f, -5.2f), g1 = pt(-22.0f, 5.2f);
+        auto h0 = pt(-22.0f, 0.0f),  h1 = pt(-30.5f, 0.0f);
+        Color gold = cursed_emerald ? Color{0.45f, 0.88f, 0.62f} : Color{0.96f, 0.76f, 0.22f};
+        cv.draw_thick_line(g0.first, g0.second, g1.first, g1.second, 2.2f * sc, gold, alpha);
+        cv.draw_thick_line(h0.first, h0.second, h1.first, h1.second, 2.4f * sc, {0.35f, 0.18f, 0.08f}, alpha);
+        cv.fill_circle(h1.first, h1.second, 2.2f * sc, gold, alpha);
+    }
+
+    // SDF Skull rendered per-pixel for lush 3D bone shading
+    int x0 = std::max(0, int(cx - 22*sc)), x1 = std::min(cv.W-1, int(cx + 22*sc));
+    int y0 = std::max(0, int(cy - 22*sc)), y1 = std::min(cv.H-1, int(cy + 22*sc));
+
+    // Pirate Bandana / Headscarf ribbon on top of skull
+    Color bone_hi = cursed_emerald ? Color{0.78f, 0.98f, 0.92f} : Color{0.97f, 0.94f, 0.84f};
+    Color bone_lo = cursed_emerald ? Color{0.18f, 0.42f, 0.44f} : Color{0.42f, 0.36f, 0.28f};
+    Color band_c  = cursed_emerald ? Color{0.10f, 0.38f, 0.35f} : Color{0.78f, 0.10f, 0.12f};
+
+    for (int y = y0; y <= y1; ++y) {
+        float ly = (y + 0.5f - cy) / sc;
+        for (int x = x0; x <= x1; ++x) {
+            float lx = (x + 0.5f - cx) / sc;
+
+            // Cranium ellipse + cheekbones + jaw
+            float d_cranium = std::sqrt((lx/13.2f)*(lx/13.2f) + ((ly+3.2f)/12.0f)*((ly+3.2f)/12.0f)) - 1.0f;
+            float d_cheekL  = std::sqrt(((lx+7.5f)/5.0f)*((lx+7.5f)/5.0f) + ((ly-3.0f)/4.2f)*((ly-3.0f)/4.2f)) - 1.0f;
+            float d_cheekR  = std::sqrt(((lx-7.5f)/5.0f)*((lx-7.5f)/5.0f) + ((ly-3.0f)/4.2f)*((ly-3.0f)/4.2f)) - 1.0f;
+            float d_jaw     = std::max(std::fabs(lx) - 6.8f + std::max(0.0f, ly-6.0f)*0.32f,
+                                       std::fabs(ly - 8.2f) - 5.2f) / 11.0f;
+
+            float d_skull = std::min({d_cranium, d_cheekL, d_cheekR, d_jaw});
+            if (d_skull < 0.0f) {
+                // Hollow eye sockets
+                float eL = std::sqrt(((lx+4.8f)/3.6f)*((lx+4.8f)/3.6f) + ((ly+0.8f)/3.4f)*((ly+0.8f)/3.4f));
+                float eR = std::sqrt(((lx-4.8f)/3.6f)*((lx-4.8f)/3.6f) + ((ly+0.8f)/3.4f)*((ly+0.8f)/3.4f));
+                // Nasal cavity (inverted heart/triangle)
+                float nose = std::sqrt(((lx)/2.0f)*((lx)/2.0f) + ((ly-4.5f)/2.5f)*((ly-4.5f)/2.5f));
+                // Teeth slits
+                bool tooth_gap = (ly > 7.6f && ly < 12.6f && std::fabs(lx) < 6.0f &&
+                                  (std::fmod(std::fabs(lx) + 0.9f, 2.2f) < 0.48f || std::fabs(ly - 10.2f) < 0.42f));
+
+                if (eL < 1.0f || eR < 1.0f) {
+                    cv.blend_px(x, y, {0.02f, 0.02f, 0.04f}, alpha);
+                    // Glowing emerald/amber eye core!
+                    float core = std::min(eL, eR);
+                    if (core < 0.62f) {
+                        float pulse = 0.78f + 0.22f * std::sin(t * 7.0f);
+                        Color eye_c = cursed_emerald ? Color{0.15f, 1.0f, 0.62f} : Color{1.0f, 0.72f, 0.18f};
+                        cv.add_px(x, y, eye_c, (1.0f - core / 0.62f) * pulse * alpha * 1.25f);
+                    }
+                } else if (nose < 1.0f && ly > 2.2f) {
+                    cv.blend_px(x, y, {0.03f, 0.03f, 0.05f}, alpha);
+                } else if (tooth_gap) {
+                    cv.blend_px(x, y, {0.08f, 0.06f, 0.08f}, alpha);
+                } else {
+                    // 3D Spherical normal shading
+                    float nz = std::sqrt(std::max(0.05f, 1.0f - clampf((lx*lx + ly*ly) / 210.0f, 0.0f, 0.95f)));
+                    float light = clampf(0.32f + 0.68f * (nz * 0.85f - lx * 0.025f - ly * 0.02f), 0.1f, 1.0f);
+                    // Crimson bandana across forehead!
+                    float band_y = -6.8f + 0.9f * std::sin(lx * 0.25f);
+                    if (ly < band_y && ly > band_y - 5.2f) {
+                        Color bc = band_c * (0.45f + 0.65f * light);
+                        cv.blend_px(x, y, bc, alpha);
+                    } else {
+                        Color bc = lerp_col(bone_lo, bone_hi, light);
+                        cv.blend_px(x, y, bc, alpha);
+                    }
+                }
+            }
+        }
+    }
+    // Glowing halos over eye sockets
+    float eye_pulse = 0.55f + 0.25f * std::sin(t * 7.0f);
+    Color eye_glow = cursed_emerald ? Color{0.10f, 1.0f, 0.55f} : Color{1.0f, 0.65f, 0.15f};
+    cv.glow_circle(cx - 4.8f*sc, cy - 0.8f*sc, 6.2f*sc, eye_glow, eye_pulse * alpha);
+    cv.glow_circle(cx + 4.8f*sc, cy - 0.8f*sc, 6.2f*sc, eye_glow, eye_pulse * alpha);
+}
+
+// 3D Rotating Aztec Gold Medallion (Act 3)
+static void draw_aztec_coin(Canvas& cv, float cx, float cy, float R, float t, float curse_mix) {
+    float spin = t * 1.85f;
+    float cs = std::cos(spin);
+    float abs_cs = std::fabs(cs);
+    float rx = std::max(2.2f, R * abs_cs);
+    float rim_thick = R * 0.14f * std::fabs(std::sin(spin));
+
+    Color gold_hi  = lerp_col({1.0f, 0.88f, 0.34f}, {0.38f, 1.0f, 0.78f}, curse_mix * 0.75f);
+    Color gold_mid = lerp_col({0.82f, 0.58f, 0.12f}, {0.14f, 0.55f, 0.48f}, curse_mix * 0.75f);
+    Color gold_lo  = lerp_col({0.34f, 0.20f, 0.04f}, {0.04f, 0.20f, 0.22f}, curse_mix * 0.75f);
+
+    cv.glow_circle(cx, cy, R * 1.7f, gold_hi, 0.32f + 0.25f * curse_mix);
+
+    int x0 = std::max(0, int(cx - R - rim_thick - 2));
+    int x1 = std::min(cv.W-1, int(cx + R + rim_thick + 2));
+    int y0 = std::max(0, int(cy - R - 2));
+    int y1 = std::min(cv.H-1, int(cy + R + 2));
+
+    for (int y = y0; y <= y1; ++y) {
+        float dy = (y + 0.5f - cy) / R;
+        if (std::fabs(dy) > 1.0f) continue;
+        float half_h = std::sqrt(1.0f - dy*dy);
+        for (int x = x0; x <= x1; ++x) {
+            float dx_raw = x + 0.5f - cx;
+            // Coin edge (extruded thickness when viewed obliquely)
+            float face_x = dx_raw / rx;
+            if (face_x*face_x + dy*dy <= 1.0f) {
+                float r2 = face_x*face_x + dy*dy;
+                float r  = std::sqrt(r2);
+                float ang = std::atan2(dy, face_x);
+                // Embossed Aztec radial notches + inner skull relief
+                float notches = (r > 0.76f && r < 0.94f) ? (0.5f + 0.5f * std::cos(ang * 16.0f)) : 0.0f;
+                float ring    = (std::fabs(r - 0.74f) < 0.045f) ? 1.0f : 0.0f;
+                // Embossed skull center
+                float sk_d = std::sqrt((face_x/0.40f)*(face_x/0.40f) + ((dy+0.06f)/0.44f)*((dy+0.06f)/0.44f));
+                float eyeL = std::sqrt(((face_x+0.15f)/0.11f)*((face_x+0.15f)/0.11f) + ((dy+0.04f)/0.11f)*((dy+0.04f)/0.11f));
+                float eyeR = std::sqrt(((face_x-0.15f)/0.11f)*((face_x-0.15f)/0.11f) + ((dy+0.04f)/0.11f)*((dy+0.04f)/0.11f));
+                float relief = notches * 0.35f + ring * 0.45f;
+                if (sk_d < 1.0f) relief += (eyeL < 1.0f || eyeR < 1.0f) ? -0.45f : 0.42f;
+                // Specular glint sweeping across the spinning face
+                float spec = std::pow(clampf(std::cos(spin * 2.0f + face_x * 1.4f - dy * 0.9f), 0.0f, 1.0f), 4.0f);
+                float shade = clampf(0.42f + 0.38f * abs_cs + relief * 0.35f + spec * 0.65f, 0.05f, 1.25f);
+                Color col = shade < 0.55f
+                    ? lerp_col(gold_lo, gold_mid, shade / 0.55f)
+                    : lerp_col(gold_mid, gold_hi, clampf((shade - 0.55f) / 0.65f, 0.0f, 1.0f));
+                cv.set_px(x, y, col);
+            } else if (std::fabs(dx_raw) <= rx * half_h + rim_thick) {
+                float rim_shade = 0.35f + 0.45f * std::fabs(std::cos(dy * 9.0f));
+                cv.set_px(x, y, lerp_col(gold_lo, gold_mid, rim_shade));
+            }
+        }
+    }
+}
+
+// Draw Kraken Tentacles + Maw (Act 5)
+static void draw_kraken(Canvas& cv, float cx, float cy, float sc, float t, float roar_amt, float death_fade) {
+    if (death_fade <= 0.01f) return;
+
+    // 8 Articulated writhing tentacles with suckers!
+    struct TentDef { float base_x, base_y, len, dir, phase, speed, thick; };
+    const TentDef tents[8] = {
+        {-52, 22, 46, -0.35f, 0.0f, 2.8f, 4.6f},
+        {-34, 24, 54, -0.15f, 1.2f, 3.3f, 5.2f},
+        {-16, 26, 48, -0.05f, 2.5f, 2.6f, 4.4f},
+        { 16, 26, 50,  0.08f, 0.8f, 3.1f, 4.5f},
+        { 35, 24, 56,  0.18f, 1.9f, 3.5f, 5.4f},
+        { 54, 22, 45,  0.38f, 3.1f, 2.9f, 4.5f},
+        {-66, 26, 38, -0.55f, 4.2f, 3.4f, 3.8f},
+        { 66, 26, 39,  0.55f, 5.0f, 3.2f, 3.8f},
+    };
+
+    Color skin_dark = {0.14f, 0.05f, 0.13f};
+    Color skin_mid  = {0.36f, 0.11f, 0.22f};
+    Color skin_hi   = {0.62f, 0.24f, 0.34f};
+    Color sucker_c  = {0.86f, 0.62f, 0.56f};
+
+    for (int k = 0; k < 8; ++k) {
+        const auto& td = tents[k];
+        float rise = smoothstep(0.0f, 1.0f, death_fade);
+        float px = cx + td.base_x * sc;
+        float py = cy + td.base_y * sc + (1.0f - rise) * 35.0f * sc;
+        const int SEGS = 22;
+        for (int s = 0; s < SEGS; ++s) {
+            float f = float(s) / SEGS;
+            float seg_len = (td.len * sc / SEGS) * (0.85f + 0.30f * roar_amt);
+            float curl = td.dir + std::sin(t * td.speed + td.phase - f * 4.2f) * (0.45f + f * 0.95f)
+                       + std::cos(t * 1.7f + td.phase) * f * 0.45f;
+            // Tip curls inward dramatically!
+            if (f > 0.68f) curl += (td.base_x < 0 ? 1.0f : -1.0f) * (f - 0.68f) * 3.8f;
+
+            float nx = px + std::sin(curl) * seg_len;
+            float ny = py - std::cos(curl) * seg_len;
+            float rad = td.thick * sc * (1.0f - f * 0.80f);
+            Color col = lerp_col(skin_dark, skin_mid, 0.35f + 0.65f * f);
+            cv.draw_thick_line(px, py, nx, ny, rad * 2.0f, col, death_fade);
+            // Wet slimy highlight edge
+            cv.draw_thick_line(px - rad*0.25f, py, nx - rad*0.25f, ny, std::max(0.8f, rad * 0.55f), skin_hi, death_fade * 0.72f);
+            // Pale sucker discs along underside
+            if (s % 2 == 1 && s < SEGS - 2) {
+                float sx = (px + nx) * 0.5f + (td.base_x < 0 ? rad*0.48f : -rad*0.48f);
+                float sy = (py + ny) * 0.5f;
+                cv.fill_circle(sx, sy, std::max(0.75f, rad * 0.38f), sucker_c, death_fade * 0.88f);
+            }
+            px = nx; py = ny;
+        }
+    }
+
+    // Colossal Kraken Maw & Glowing Abyssal Eyes rising in center!
+    float maw_y = cy + (10.0f - roar_amt * 14.0f) * sc + (1.0f - death_fade) * 30.0f * sc;
+    float maw_r = (11.5f + roar_amt * 4.5f) * sc;
+    // Outer fleshy mantle
+    cv.fill_circle(cx, maw_y, maw_r * 1.18f, skin_dark, death_fade * 0.96f);
+    cv.fill_circle(cx, maw_y, maw_r * 0.92f, {0.04f, 0.01f, 0.03f}, death_fade);
+    // Concentric rings of razor teeth!
+    for (int ring = 0; ring < 2; ++ring) {
+        int teeth = ring == 0 ? 14 : 10;
+        float tr = maw_r * (ring == 0 ? 0.84f : 0.54f);
+        for (int i = 0; i < teeth; ++i) {
+            float a = 2.0f * PI * i / teeth + t * (ring == 0 ? 0.6f : -0.9f);
+            float tx0 = cx + std::cos(a) * tr;
+            float ty0 = maw_y + std::sin(a) * tr * 0.82f;
+            float tx1 = cx + std::cos(a) * (tr - 3.2f * sc);
+            float ty1 = maw_y + std::sin(a) * (tr - 3.2f * sc) * 0.82f;
+            cv.draw_thick_line(tx0, ty0, tx1, ty1, std::max(1.0f, 1.3f * sc), {0.92f, 0.86f, 0.72f}, death_fade);
+        }
+    }
+    // Two furious glowing amber-crimson eyes above the maw
+    float eye_y = maw_y - maw_r * 0.85f;
+    for (int s = -1; s <= 1; s += 2) {
+        float ex = cx + s * 6.5f * sc;
+        cv.fill_circle(ex, eye_y, 2.6f * sc, {1.0f, 0.35f + 0.35f*roar_amt, 0.08f}, death_fade);
+        cv.fill_circle(ex, eye_y, 1.0f * sc, {0.05f, 0.0f, 0.0f}, death_fade); // vertical slit pupil
+        cv.glow_circle(ex, eye_y, (7.0f + 5.0f*roar_amt) * sc, {1.0f, 0.25f, 0.05f}, (0.6f + 0.5f*roar_amt) * death_fade);
+    }
+}
+
+// Fast ANSI u8 formatter
+static inline void append_u8(std::string& out, uint8_t v) {
+    if (v >= 100) {
+        out.push_back(char('0' + v / 100));
+        out.push_back(char('0' + (v / 10) % 10));
+        out.push_back(char('0' + v % 10));
+    } else if (v >= 10) {
+        out.push_back(char('0' + v / 10));
+        out.push_back(char('0' + v % 10));
+    } else {
+        out.push_back(char('0' + v));
+    }
+}
+
+static inline uint8_t to_u8(float v) {
+    if (v <= 0.0f) return 0;
+    if (v >= 1.0f) return 255;
+    return uint8_t(v * 255.0f + 0.5f);
+}
+
+// Terminal raw mode guard
+struct TermGuard {
+    termios orig{};
+    bool active = false;
+    void enable() {
+        if (tcgetattr(STDIN_FILENO, &orig) == 0) {
+            termios raw = orig;
+            raw.c_lflag &= ~(ICANON | ECHO);
+            raw.c_cc[VMIN] = 0;
+            raw.c_cc[VTIME] = 0;
+            tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+            int fl = fcntl(STDIN_FILENO, F_GETFL, 0);
+            fcntl(STDIN_FILENO, F_SETFL, fl | O_NONBLOCK);
+            active = true;
+        }
+        // Alt screen + hide cursor + clear
+        const char* seq = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
+        (void)!write(STDOUT_FILENO, seq, std::strlen(seq));
+    }
+    void disable() {
+        const char* seq = "\x1b[0m\x1b[?25h\x1b[?1049l";
+        (void)!write(STDOUT_FILENO, seq, std::strlen(seq));
+        if (active) {
+            tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+            active = false;
+        }
+    }
+    ~TermGuard() { disable(); }
+};
+
+struct CannonShot {
+    float t0;
+    bool from_left; // true = Pearl -> Dutchman, false = Dutchman -> Pearl
+    bool exploded = false;
+    bool splashed = false;
+};
+
+int main(int argc, char** argv) {
+    std::signal(SIGINT, handle_sig);
+    std::signal(SIGTERM, handle_sig);
+    std::signal(SIGWINCH, handle_sig);
+    std::signal(SIGCHLD, SIG_IGN);
+
+    std::string wav_path = (argc > 1) ? argv[1] : "/tmp/pirates_show/soundtrack.wav";
+    bool no_audio = (argc > 2 && std::string(argv[2]) == "--no-audio");
+
+    AudioAnalyzer audio;
+    audio.load(wav_path);
+
+    TermGuard term;
+    term.enable();
+
+    auto get_size = []() -> std::pair<int,int> {
+        winsize ws{};
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40 && ws.ws_row >= 14) {
+            return {ws.ws_col, ws.ws_row};
+        }
+        return {140, 42};
+    };
+
+    auto [cols, rows] = get_size();
+    Canvas cv;
+    cv.resize(cols, (rows - 3) * 2);
+
+    // Launch audio player cleanly in background
+    if (!no_audio) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) { dup2(devnull, 0); dup2(devnull, 1); dup2(devnull, 2); close(devnull); }
+            execlp("pw-play", "pw-play", wav_path.c_str(), (char*)nullptr);
+            execlp("paplay", "paplay", wav_path.c_str(), (char*)nullptr);
+            execlp("ffplay", "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", wav_path.c_str(), (char*)nullptr);
+            _exit(1);
+        } else if (pid > 0) {
+            g_audio_pid = pid;
+        }
+    }
+
+    ParticleSystem ps;
+    Rng rng(1707u);
+
+    // Pre-generate starfield & cave gold coins
+    struct Star { float x, y, b, ph; };
+    std::vector<Star> stars(160);
+    for (auto& s : stars) s = {rng.frand(), rng.range(0.0f, 0.58f), rng.range(0.35f, 1.0f), rng.range(0.0f, 6.28f)};
+
+    // Pre-scheduled cannon volleys matching gen_audio.py timestamps!
+    std::vector<CannonShot> shots = {
+        {38.00f, true},  {38.35f, true},
+        {40.50f, false}, {40.80f, false},
+        {42.80f, true},  {43.10f, false},
+        {44.60f, false}, {46.20f, true},
+        {48.00f, false}, {49.50f, true},
+    };
+    std::vector<float> sword_times = {44.20f, 45.10f, 45.65f, 46.80f, 47.35f, 48.60f};
+    std::vector<bool> sword_fired(sword_times.size(), false);
+    bool kraken_blast1 = false, kraken_blast2 = false, kraken_splash = false;
+
+    std::string out_buf;
+    out_buf.reserve(4 * 1024 * 1024);
+
+    constexpr float TOTAL_DUR = 86.0f;
+    auto t_origin = std::chrono::steady_clock::now();
+    auto t_prev = t_origin;
+    float fps_smooth = 60.0f;
+    float shake = 0.0f;
+    float flash_white = 0.0f;
+    std::array<float, 24> smooth_bands{};
+
+    while (!g_quit) {
+        auto now = std::chrono::steady_clock::now();
+        float t = std::chrono::duration<float>(now - t_origin).count();
+        float dt = clampf(std::chrono::duration<float>(now - t_prev).count(), 0.001f, 0.05f);
+        t_prev = now;
+        fps_smooth = lerpf(fps_smooth, 1.0f / dt, 0.08f);
+
+        if (g_resized) {
+            g_resized = 0;
+            auto sz = get_size();
+            cols = sz.first; rows = sz.second;
+            cv.resize(cols, (rows - 3) * 2);
+        }
+
+        // Check keyboard input (non-blocking)
+        char ch = 0;
+        while (read(STDIN_FILENO, &ch, 1) == 1) {
+            if (ch == 'q' || ch == 'Q' || ch == 27 || ch == 3) {
+                g_quit = 1;
+            } else if (ch == ' ') {
+                // Interactive bonus cannonball/firework blast!
+                shake = std::max(shake, 3.2f);
+                flash_white = std::max(flash_white, 0.45f);
+                if (!no_audio) {
+                    pid_t sfx = fork();
+                    if (sfx == 0) {
+                        int dn = open("/dev/null", O_RDWR);
+                        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
+                        execlp("pw-play", "pw-play", "/tmp/pirates_show/cannon_sfx.wav", (char*)nullptr);
+                        _exit(0);
+                    }
+                }
+                ps.explode(cv.W * rng.range(0.25f, 0.75f), cv.H * rng.range(0.25f, 0.65f),
+                           95, 55.0f, {1.0f, 0.94f, 0.45f}, {1.0f, 0.22f, 0.05f}, 24.0f);
+            } else if (t > TOTAL_DUR - 1.5f) {
+                g_quit = 1;
+            }
+        }
+        if (t > TOTAL_DUR + 2.5f) break;
+
+        // Sample real-time audio spectrum!
+        std::array<float, 24> raw_bands{};
+        float bass = 0.0f, rms = 0.0f;
+        audio.sample(t, raw_bands, bass, rms);
+        for (int i = 0; i < 24; ++i) {
+            smooth_bands[i] = std::max(raw_bands[i], smooth_bands[i] * std::exp(-dt * 9.0f));
+        }
+
+        shake *= std::exp(-dt * 6.5f);
+        flash_white *= std::exp(-dt * 7.5f);
+
+        const int W = cv.W, H = cv.H;
+        const float sc = std::min(W / 150.0f, H / 80.0f);
+        float shx = (shake > 0.05f) ? rng.range(-shake, shake) * sc * 1.4f : 0.0f;
+        float shy = (shake > 0.05f) ? rng.range(-shake, shake) * sc * 1.0f : 0.0f;
+
+        // Lightning intensity helper (synced to soundtrack thunder timestamps!)
+        auto lightning_at = [&](float lt) -> float {
+            float d = t - lt;
+            if (d < 0.0f || d > 0.95f) return 0.0f;
+            float env = std::exp(-d * 4.5f) * (0.55f + 0.45f * std::sin(d * 46.0f));
+            return clampf(env, 0.0f, 1.0f);
+        };
+
+        std::string act_title = "PIRATES OF THE CARIBBEAN";
+        std::string subtitle  = "";
+
+        // =====================================================================
+        // ACT 1 (0.0 - 11.5s): MOONLIT OVERTURE & JACK'S ENCHANTED COMPASS
+        // =====================================================================
+        if (t < 11.5f) {
+            act_title = "ACT I : DEAD MEN TELL NO TALES";
+            float l_flash = lightning_at(0.50f);
+            float hor = H * 0.64f;
+
+            // Moonlit night sky
+            for (int y = 0; y < int(hor); ++y) {
+                float fy = float(y) / hor;
+                Color sky = lerp_col({0.015f, 0.025f, 0.075f}, {0.055f, 0.095f, 0.19f}, fy);
+                sky = sky + Color{0.35f, 0.48f, 0.65f} * (l_flash * 0.55f);
+                for (int x = 0; x < W; ++x) cv.set_px(x, y, sky);
+            }
+            // Twinkling stars
+            for (const auto& s : stars) {
+                int sx = int(s.x * W), sy = int(s.y * hor);
+                float tw = 0.5f + 0.5f * std::sin(t * 2.5f + s.ph);
+                cv.add_px(sx, sy, {0.80f, 0.88f, 1.0f}, s.b * tw * 0.85f);
+            }
+            // Colossal Full Moon with craters & halo
+            float mx = W * 0.74f, my = H * 0.24f, mr = 12.5f * sc;
+            cv.glow_circle(mx, my, mr * 3.8f, {0.42f, 0.58f, 0.85f}, 0.35f + bass * 0.15f);
+            cv.fill_circle(mx, my, mr, {0.93f, 0.95f, 1.0f}, 0.98f);
+            cv.fill_circle(mx - mr*0.25f, my - mr*0.18f, mr*0.28f, {0.76f, 0.80f, 0.88f}, 0.45f);
+            cv.fill_circle(mx + mr*0.30f, my + mr*0.22f, mr*0.20f, {0.76f, 0.80f, 0.88f}, 0.40f);
+
+            if (l_flash > 0.05f) {
+                draw_lightning(cv, W*0.22f, 0, W*0.17f, hor, 101u, l_flash);
+            }
+
+            // Shimmering midnight ocean with moon reflection path
+            for (int y = int(hor); y < H; ++y) {
+                float fy = (y - hor) / std::max(1.0f, H - hor);
+                for (int x = 0; x < W; ++x) {
+                    float wv = std::sin(x * 0.09f + t * 2.2f + fy * 16.0f) * std::cos(x * 0.04f - t * 1.4f);
+                    Color sea = lerp_col({0.02f, 0.05f, 0.11f}, {0.01f, 0.025f, 0.06f}, fy);
+                    float ref_dx = (x - mx) / (mr * (1.2f + fy * 3.6f));
+                    float moon_ref = std::exp(-ref_dx * ref_dx * 2.4f) * (0.45f + 0.55f * std::max(0.0f, wv));
+                    sea = sea + Color{0.62f, 0.76f, 0.96f} * (moon_ref * (0.65f - fy*0.25f))
+                              + Color{0.25f, 0.38f, 0.55f} * (l_flash * 0.45f);
+                    cv.set_px(x, y, sea);
+                }
+            }
+
+            // Distant silhouette of the Black Pearl approaching through mist
+            float ship_sc = lerpf(0.42f, 0.88f, smoothstep(6.5f, 11.4f, t)) * sc;
+            float ship_x = lerpf(W * 0.24f, W * 0.46f, smoothstep(0.0f, 11.4f, t));
+            float ship_y = hor + 3.0f * sc + std::sin(t * 2.1f) * 1.5f;
+            draw_galleon(cv, ship_x, ship_y, ship_sc, std::sin(t * 1.7f) * 0.05f, 1.0f, SHIP_SILHOUETTE, t, l_flash);
+
+            // 3D Enchanted Golden Compass rising in center
+            float comp_a = smoothstep(1.2f, 2.8f, t) * (1.0f - smoothstep(8.2f, 10.2f, t));
+            float comp_r = (16.5f + bass * 2.5f) * sc * (0.85f + 0.15f * smoothstep(1.2f, 3.0f, t));
+            draw_3d_compass(cv, W * 0.50f, H * 0.47f, comp_r, t, comp_a);
+
+            // Golden compass sparkles during magic shimmer (4.2s - 7.5s)
+            if (t > 3.8f && t < 8.5f && rng.frand() < 0.7f) {
+                float a = rng.range(0, 2*PI), d = rng.range(0.5f, 1.3f) * comp_r;
+                ps.spawn(W*0.5f + std::cos(a)*d, H*0.47f + std::sin(a)*d,
+                         rng.range(-8, 8), rng.range(-14, -3), rng.range(0.6f, 1.3f), 1.0f,
+                         {1.0f, 0.85f, 0.30f}, true, 0.0f);
+            }
+
+            // Cinematic Golden Title Overlay
+            float tit_a = smoothstep(2.0f, 3.3f, t) * (1.0f - smoothstep(6.8f, 8.2f, t));
+            int t_sc = std::max(1, int(std::round(W / 115.0f)));
+            draw_text_centered(cv, "PIRATES OF THE CARIBBEAN", H * 0.16f, t_sc,
+                               {1.0f, 0.94f, 0.55f}, {0.85f, 0.48f, 0.08f}, tit_a);
+            draw_text_centered(cv, "DEAD MEN TELL NO TALES", H * 0.84f, std::max(1, t_sc - (t_sc>1?1:0)),
+                               {0.80f, 0.90f, 1.0f}, {0.42f, 0.58f, 0.82f}, smoothstep(3.5f, 4.8f, t) * (1.0f - smoothstep(9.0f, 10.6f, t)));
+
+            if (t > 11.30f) flash_white = std::max(flash_white, (t - 11.30f) * 4.5f);
+        }
+
+        // =====================================================================
+        // ACT 2 (11.5 - 24.5s): HOIST THE COLOURS — THE BLACK PEARL IN A STORM
+        // =====================================================================
+        else if (t < 24.5f) {
+            act_title = "ACT II : HOIST THE COLOURS - THE BLACK PEARL";
+            float l1 = lightning_at(14.0f), l2 = lightning_at(18.5f), l3 = lightning_at(22.2f);
+            float l_flash = std::max({l1, l2, l3});
+            if (l_flash > 0.72f) shake = std::max(shake, 1.8f);
+
+            float hor = H * 0.54f;
+            // Dramatic swirling storm clouds
+            for (int y = 0; y < int(hor + 8); ++y) {
+                float fy = float(y) / std::max(1.0f, hor);
+                for (int x = 0; x < W; ++x) {
+                    float c1 = std::sin(x * 0.045f + t * 0.8f) * std::cos(y * 0.09f - t * 0.4f);
+                    float c2 = std::sin(x * 0.11f - t * 1.4f + y * 0.05f) * 0.5f;
+                    float cloud = clampf(0.5f + 0.35f * (c1 + c2), 0.0f, 1.0f);
+                    Color sky = lerp_col({0.02f, 0.03f, 0.06f}, {0.08f, 0.12f, 0.19f}, cloud * (0.4f + 0.6f * fy));
+                    sky = sky + Color{0.48f, 0.64f, 0.92f} * (l_flash * (0.35f + 0.45f * cloud));
+                    cv.set_px(x, y, sky);
+                }
+            }
+
+            // Lightning Bolts!
+            if (l1 > 0.05f) draw_lightning(cv, W*0.78f, 0, W*0.72f, hor + 5, 201u, l1);
+            if (l2 > 0.05f) draw_lightning(cv, W*0.24f, 0, W*0.30f, hor + 4, 202u, l2);
+            if (l3 > 0.05f) draw_lightning(cv, W*0.58f, 0, W*0.52f, hor + 6, 203u, l3);
+
+            // Background ocean layer
+            for (int x = 0; x < W; ++x) {
+                int wy = int(wave_y(float(x) + t * 28.0f, t * 0.85f, hor, 3.8f * sc, 1.0f));
+                for (int y = std::max(0, wy); y < H; ++y) {
+                    float d = (y - wy) / std::max(1.0f, float(H - wy));
+                    Color wc = lerp_col({0.04f, 0.14f, 0.22f}, {0.01f, 0.04f, 0.08f}, d);
+                    wc = wc + Color{0.25f, 0.40f, 0.58f} * (l_flash * 0.5f);
+                    if (y - wy < 2) wc = lerp_col(wc, {0.65f, 0.82f, 0.92f}, 0.45f);
+                    cv.set_px(x, y, wc);
+                }
+            }
+
+            // Hero Black Pearl riding the middle wave swell!
+            float ship_x = W * (0.46f + 0.06f * std::sin((t - 11.5f) * 0.45f)) + shx;
+            float wy_l = wave_y(ship_x - 18.0f*sc + t*42.0f, t, hor + 10.0f*sc, 5.8f*sc, 1.15f);
+            float wy_r = wave_y(ship_x + 18.0f*sc + t*42.0f, t, hor + 10.0f*sc, 5.8f*sc, 1.15f);
+            float ship_y = (wy_l + wy_r) * 0.5f - 1.5f * sc + shy;
+            float pitch  = std::atan2(wy_r - wy_l, 36.0f * sc) * 0.85f;
+            float pearl_sc = 1.48f * sc;
+
+            draw_galleon(cv, ship_x, ship_y, pearl_sc, pitch, 1.0f, SHIP_PEARL, t, l_flash);
+
+            // Bow spray erupting as ship pitches forward
+            if (rng.frand() < 0.75f) {
+                float bow_x = ship_x + 25.0f * pearl_sc;
+                float bow_y = ship_y + 2.0f * pearl_sc;
+                ps.spawn(bow_x, bow_y, rng.range(-25, 18), rng.range(-36, -12),
+                         rng.range(0.35f, 0.85f), rng.range(0.9f, 1.8f),
+                         {0.78f, 0.90f, 0.98f}, false, 65.0f);
+            }
+
+            // Foreground crashing dark emerald-indigo storm waves overlapping hull bottom!
+            for (int layer = 0; layer < 2; ++layer) {
+                float by = hor + (12.0f + layer * 10.5f) * sc;
+                float amp = (6.2f + layer * 2.8f) * sc;
+                float spd = (44.0f + layer * 24.0f);
+                for (int x = 0; x < W; ++x) {
+                    float yf = wave_y(float(x) + t * spd, t * (1.0f + layer*0.2f), by, amp, 1.25f) + shy;
+                    int wy = int(yf);
+                    for (int y = std::max(0, wy); y < H; ++y) {
+                        float depth = (y - wy) / std::max(1.0f, float(H - wy));
+                        Color col = (layer == 0)
+                            ? lerp_col({0.03f, 0.16f, 0.24f}, {0.01f, 0.05f, 0.10f}, depth)
+                            : lerp_col({0.02f, 0.11f, 0.18f}, {0.005f, 0.02f, 0.05f}, depth);
+                        col = col + Color{0.25f, 0.42f, 0.58f} * (l_flash * 0.5f);
+                        // Whitecap foam crests
+                        if (y - wy <= 1 && (std::sin(x * 0.18f + t * 4.0f) > -0.2f)) {
+                            col = lerp_col(col, {0.82f, 0.92f, 0.98f}, 0.72f);
+                        }
+                        cv.set_px(x, y, col);
+                    }
+                }
+            }
+
+            // Driving diagonal storm rain!
+            for (int r = 0; r < 95; ++r) {
+                float rx = std::fmod(rng.frand() * W * 1.4f - t * 65.0f + W * 10.0f, float(W));
+                float ry = std::fmod(rng.frand() * H + t * 145.0f, float(H));
+                cv.draw_thick_line(rx, ry, rx - 2.2f, ry + 4.8f, 0.7f, {0.60f, 0.76f, 0.92f}, 0.36f + l_flash*0.3f, true);
+            }
+
+            float cap_a = smoothstep(12.2f, 13.4f, t) * (1.0f - smoothstep(16.8f, 18.0f, t));
+            draw_text_centered(cv, "HOIST THE COLOURS!", H * 0.13f, std::max(1, int(std::round(W / 120.0f))),
+                               {1.0f, 0.90f, 0.45f}, {0.88f, 0.42f, 0.10f}, cap_a);
+            float q_a = smoothstep(18.8f, 19.8f, t) * (1.0f - smoothstep(23.2f, 24.2f, t));
+            draw_text_centered(cv, "DRINK UP ME HEARTIES, YO HO!", H * 0.13f, std::max(1, int(std::round(W / 160.0f))),
+                               {0.85f, 0.95f, 1.0f}, {0.45f, 0.72f, 0.95f}, q_a);
+        }
+
+        // =====================================================================
+        // ACT 3 (24.5 - 36.5s): THE AZTEC CURSE — ISLA DE MUERTA
+        // =====================================================================
+        else if (t < 36.5f) {
+            act_title = "ACT III : THE CURSE OF ISLA DE MUERTA";
+            float curse = smoothstep(29.7f, 30.8f, t); // Moonlight snaps on at 30.0s!
+            if (t >= 29.95f && t < 30.08f) { flash_white = 0.65f; shake = 2.2f; }
+
+            // Cavern background: warm torchlight -> eerie moonlit emerald-cyan!
+            Color bg_top = lerp_col({0.08f, 0.04f, 0.02f}, {0.01f, 0.06f, 0.09f}, curse);
+            Color bg_bot = lerp_col({0.18f, 0.09f, 0.03f}, {0.02f, 0.14f, 0.15f}, curse);
+            for (int y = 0; y < H; ++y) {
+                float fy = float(y) / H;
+                Color row_c = lerp_col(bg_top, bg_bot, fy);
+                for (int x = 0; x < W; ++x) {
+                    float stal = std::sin(x * 0.13f) * 6.0f + std::cos(x * 0.31f) * 3.0f;
+                    if (y < int(8.0f * sc + stal)) {
+                        cv.set_px(x, y, row_c * 0.35f);
+                    } else {
+                        cv.set_px(x, y, row_c);
+                    }
+                }
+            }
+
+            // Volumetric Moonlight Beam descending from cavern skylight!
+            if (curse > 0.01f) {
+                for (int y = 0; y < H; ++y) {
+                    float fy = float(y) / H;
+                    float beam_w = (18.0f + fy * 34.0f) * sc;
+                    float beam_cx = W * 0.50f + (fy - 0.5f) * 14.0f * sc;
+                    int bx0 = std::max(0, int(beam_cx - beam_w));
+                    int bx1 = std::min(W - 1, int(beam_cx + beam_w));
+                    for (int x = bx0; x <= bx1; ++x) {
+                        float d = std::fabs(x - beam_cx) / beam_w;
+                        float glow = (1.0f - d*d) * (0.35f + 0.15f * std::sin(y * 0.08f - t * 3.0f));
+                        cv.add_px(x, y, {0.18f, 0.72f, 0.78f}, glow * curse * 0.45f);
+                    }
+                }
+            }
+
+            // Glittering Mountains of Aztec Gold Treasure along the bottom!
+            for (int x = 0; x < W; ++x) {
+                float nx = float(x) / W;
+                float mound = H * 0.79f - (std::sin(nx * PI) * 13.0f + std::sin(nx * 19.0f) * 3.2f) * sc;
+                for (int y = std::max(0, int(mound)); y < H; ++y) {
+                    float sparkle = std::sin(x * 1.7f + y * 2.9f + t * 6.0f);
+                    Color gc = lerp_col({0.42f, 0.25f, 0.04f}, {0.98f, 0.76f, 0.16f}, clampf(0.35f + 0.55f * sparkle, 0.0f, 1.0f));
+                    gc = lerp_col(gc, Color{0.18f, 0.65f, 0.55f} * (0.4f + 0.6f * std::max(0.0f, sparkle)), curse * 0.65f);
+                    cv.set_px(x, y, gc);
+                }
+            }
+
+            // Before 30s: Spinning 3D Aztec Medallion! After 30s: transforms into Cursed Emerald Pirate Skull!
+            if (t < 30.8f) {
+                float coin_r = (19.0f + bass * 3.0f) * sc * (1.0f - smoothstep(30.1f, 30.8f, t));
+                draw_aztec_coin(cv, W * 0.50f + shx, H * 0.44f + shy, std::max(2.0f, coin_r), t, curse);
+            }
+            if (curse > 0.05f) {
+                float skull_sc = (1.15f + bass * 0.14f) * sc * smoothstep(29.8f, 30.8f, t);
+                draw_jolly_roger(cv, W * 0.50f + shx, H * 0.44f + shy, skull_sc, t, true, curse);
+            }
+
+            // Floating cursed emerald wisps / golden dust motes
+            if (rng.frand() < 0.85f) {
+                Color mc = lerp_col({1.0f, 0.82f, 0.28f}, {0.15f, 1.0f, 0.65f}, curse);
+                ps.spawn(rng.range(W*0.18f, W*0.82f), H * 0.82f, rng.range(-7, 7), rng.range(-24, -8),
+                         rng.range(0.9f, 2.0f), rng.range(0.8f, 1.6f), mc, true, -4.0f);
+            }
+
+            if (t < 29.7f) {
+                draw_text_centered(cv, "THE AZTEC GOLD OF CORTEZ", H * 0.12f, std::max(1, int(std::round(W / 145.0f))),
+                                   {1.0f, 0.92f, 0.48f}, {0.82f, 0.48f, 0.08f}, smoothstep(25.2f, 26.2f, t) * (1.0f - smoothstep(28.8f, 29.6f, t)));
+            } else {
+                draw_text_centered(cv, "YOU BEST START BELIEVIN' IN GHOST STORIES...", H * 0.11f, std::max(1, int(std::round(W / 195.0f))),
+                                   {0.45f, 1.0f, 0.82f}, {0.12f, 0.65f, 0.60f}, smoothstep(30.4f, 31.4f, t) * (1.0f - smoothstep(35.3f, 36.3f, t)));
+                draw_text_centered(cv, "YOU'RE IN ONE!", H * 0.88f, std::max(1, int(std::round(W / 120.0f))),
+                                   {0.75f, 1.0f, 0.88f}, {0.15f, 0.88f, 0.55f}, smoothstep(31.8f, 32.6f, t) * (1.0f - smoothstep(35.3f, 36.3f, t)));
+            }
+        }
+
+        // =====================================================================
+        // ACT 4 (36.5 - 51.5s): BROADSIDE! — BLACK PEARL VS FLYING DUTCHMAN
+        // =====================================================================
+        else if (t < 51.5f) {
+            act_title = "ACT IV : BROADSIDE! BLACK PEARL VS FLYING DUTCHMAN";
+            float hor = H * 0.56f;
+
+            // Fiery battle sky lit by cannon glow
+            for (int y = 0; y < int(hor + 4); ++y) {
+                float fy = float(y) / std::max(1.0f, hor);
+                Color sky = lerp_col({0.03f, 0.03f, 0.07f}, {0.16f, 0.09f, 0.09f}, fy);
+                sky = sky + Color{0.45f, 0.25f, 0.08f} * clampf(shake * 0.22f, 0.0f, 0.6f);
+                for (int x = 0; x < W; ++x) cv.set_px(x, y, sky);
+            }
+            // Background sea
+            for (int y = int(hor); y < H; ++y) {
+                float fy = (y - hor) / std::max(1.0f, H - hor);
+                Color sc_c = lerp_col({0.03f, 0.13f, 0.18f}, {0.01f, 0.04f, 0.07f}, fy);
+                for (int x = 0; x < W; ++x) cv.set_px(x, y, sc_c);
+            }
+
+            // Ship positions
+            float pearl_x = W * 0.23f + shx;
+            float dutch_x = W * 0.77f + shx;
+            float pearl_y = wave_y(pearl_x + t*30.0f, t, hor + 8.0f*sc, 4.5f*sc, 1.0f) + shy;
+            float dutch_y = wave_y(dutch_x - t*26.0f, t, hor + 8.0f*sc, 4.5f*sc, 1.0f) + shy;
+            float b_sc = 1.12f * sc;
+
+            draw_galleon(cv, pearl_x, pearl_y, b_sc, std::sin(t * 2.2f) * 0.06f,  1.0f, SHIP_PEARL,    t, clampf(shake*0.25f, 0.0f, 0.7f));
+            draw_galleon(cv, dutch_x, dutch_y, b_sc, std::cos(t * 2.0f) * 0.06f, -1.0f, SHIP_DUTCHMAN, t, clampf(shake*0.25f, 0.0f, 0.7f));
+
+            // Process synchronized Cannon Broadsides!
+            for (auto& shot : shots) {
+                float age = t - shot.t0;
+                if (age < 0.0f || age > 1.45f) continue;
+
+                float x_start = shot.from_left ? (pearl_x + 16.0f*b_sc) : (dutch_x - 16.0f*b_sc);
+                float y_start = (shot.from_left ? pearl_y : dutch_y) - 3.5f*b_sc;
+                float x_end   = shot.from_left ? (dutch_x - 8.0f*b_sc)  : (pearl_x + 8.0f*b_sc);
+                float y_end   = (shot.from_left ? dutch_y : pearl_y) - 4.0f*b_sc;
+
+                // Muzzle flash & smoke burst at t0!
+                if (!shot.exploded) {
+                    shot.exploded = true;
+                    shake = std::max(shake, 2.8f);
+                    ps.explode(x_start, y_start, 36, 36.0f, {1.0f, 0.90f, 0.40f}, {0.95f, 0.35f, 0.08f}, 12.0f);
+                    // Smoke cloud
+                    for (int s = 0; s < 14; ++s) {
+                        ps.spawn(x_start, y_start, (shot.from_left ? 1.0f : -1.0f)*rng.range(8, 28), rng.range(-12, 6),
+                                 rng.range(0.6f, 1.3f), rng.range(2.2f, 4.2f), {0.55f, 0.56f, 0.60f}, false, -6.0f);
+                    }
+                }
+                if (age < 0.18f) {
+                    cv.glow_circle(x_start, y_start, 14.0f*sc*(1.0f - age/0.18f), {1.0f, 0.72f, 0.22f}, 1.1f);
+                }
+
+                // Parabolic flying cannonball! (flight time = 0.72s to match +0.75s splash SFX!)
+                constexpr float FLIGHT = 0.72f;
+                if (age < FLIGHT) {
+                    float u = age / FLIGHT;
+                    float bx = lerpf(x_start, x_end, u);
+                    float by = lerpf(y_start, y_end, u) - 4.0f * u * (1.0f - u) * 20.0f * sc;
+                    cv.fill_circle(bx, by, 1.8f * sc, {0.15f, 0.14f, 0.16f}, 1.0f);
+                    cv.glow_circle(bx, by, 4.8f * sc, {1.0f, 0.45f, 0.10f}, 0.85f);
+                    ps.spawn(bx, by, rng.range(-4, 4), rng.range(-4, 4), 0.22f, 1.3f, {0.85f, 0.45f, 0.15f}, true, 0.0f);
+                } else if (!shot.splashed) {
+                    shot.splashed = true;
+                    shake = std::max(shake, 2.2f);
+                    ps.explode(x_end, y_end, 42, 42.0f, {1.0f, 0.85f, 0.30f}, {1.0f, 0.22f, 0.04f}, 30.0f);
+                    ps.splash(x_end + rng.range(-8, 8)*sc, hor + 10.0f*sc, 34, 46.0f*sc);
+                }
+            }
+
+            // Sword-clash metallic spark bursts synced to sword SFX!
+            for (size_t i = 0; i < sword_times.size(); ++i) {
+                float age = t - sword_times[i];
+                if (age >= 0.0f && age < 0.45f) {
+                    float sx = W * (0.45f + 0.10f * std::sin(float(i) * 2.1f));
+                    float sy = H * (0.42f + 0.08f * std::cos(float(i) * 1.7f));
+                    if (!sword_fired[i]) {
+                        sword_fired[i] = true;
+                        ps.explode(sx, sy, 28, 48.0f, {1.0f, 1.0f, 0.90f}, {0.65f, 0.85f, 1.0f}, 35.0f);
+                    }
+                    float k = 1.0f - age / 0.45f;
+                    // Crossing bright cutlass glint X!
+                    cv.draw_thick_line(sx - 12*sc*k, sy - 9*sc*k, sx + 12*sc*k, sy + 9*sc*k, 1.8f, {0.95f, 0.98f, 1.0f}, k, true);
+                    cv.draw_thick_line(sx - 12*sc*k, sy + 9*sc*k, sx + 12*sc*k, sy - 9*sc*k, 1.8f, {1.0f, 0.92f, 0.55f}, k, true);
+                    cv.glow_circle(sx, sy, 10.0f*sc*k, {1.0f, 0.95f, 0.70f}, k * 0.95f);
+                }
+            }
+
+            // Foreground battle waves
+            for (int x = 0; x < W; ++x) {
+                int wy = int(wave_y(float(x) + t * 38.0f, t * 1.15f, hor + 13.5f * sc, 5.2f * sc, 1.1f) + shy);
+                for (int y = std::max(0, wy); y < H; ++y) {
+                    float d = (y - wy) / std::max(1.0f, float(H - wy));
+                    Color wc = lerp_col({0.03f, 0.15f, 0.21f}, {0.01f, 0.04f, 0.08f}, d);
+                    if (y - wy <= 1) wc = lerp_col(wc, {0.82f, 0.92f, 0.96f}, 0.65f);
+                    cv.set_px(x, y, wc);
+                }
+            }
+
+            float cap_a = smoothstep(37.0f, 38.0f, t) * (1.0f - smoothstep(42.0f, 43.2f, t));
+            draw_text_centered(cv, "FIRE ALL CANNONS!", H * 0.12f, std::max(1, int(std::round(W / 120.0f))),
+                               {1.0f, 0.88f, 0.35f}, {1.0f, 0.25f, 0.05f}, cap_a);
+            float q_a = smoothstep(44.5f, 45.5f, t) * (1.0f - smoothstep(50.2f, 51.2f, t));
+            draw_text_centered(cv, "TAKE WHAT YOU CAN - GIVE NOTHING BACK!", H * 0.12f, std::max(1, int(std::round(W / 190.0f))),
+                               {1.0f, 0.95f, 0.70f}, {0.95f, 0.50f, 0.12f}, q_a);
+        }
+
+        // =====================================================================
+        // ACT 5 (51.5 - 65.5s): RELEASE THE KRAKEN! — MAELSTROM BOSS BATTLE
+        // =====================================================================
+        else if (t < 65.5f) {
+            act_title = "ACT V : RELEASE THE KRAKEN!";
+            float l_flash = std::max(lightning_at(51.5f), lightning_at(57.5f));
+            float roar1 = clampf(1.0f - std::fabs(t - 55.8f) / 1.8f, 0.0f, 1.0f);
+            float roar2 = clampf(1.0f - std::fabs(t - 61.0f) / 1.8f, 0.0f, 1.0f);
+            float roar  = std::max(roar1, roar2);
+            if (roar > 0.35f) shake = std::max(shake, roar * 2.5f);
+
+            // Climax double-cannon rum-barrel blast at 62.5s & 62.7s!
+            if (t >= 62.50f && !kraken_blast1) {
+                kraken_blast1 = true; shake = 6.0f; flash_white = 0.85f;
+                ps.explode(W*0.50f, H*0.52f, 140, 75.0f*sc, {1.0f, 0.95f, 0.55f}, {1.0f, 0.22f, 0.04f}, 18.0f);
+            }
+            if (t >= 62.72f && !kraken_blast2) {
+                kraken_blast2 = true; shake = 6.5f; flash_white = 0.90f;
+                ps.explode(W*0.50f, H*0.48f, 140, 82.0f*sc, {1.0f, 1.0f, 0.85f}, {1.0f, 0.38f, 0.05f}, 20.0f);
+            }
+            if (t >= 63.30f && !kraken_splash) {
+                kraken_splash = true;
+                ps.splash(W*0.50f, H*0.64f, 110, 72.0f*sc);
+            }
+
+            float death_fade = 1.0f - smoothstep(62.8f, 64.8f, t);
+
+            // Swirling 3D Maelstrom Whirlpool rendered per-pixel!
+            float vcx = W * 0.50f + shx;
+            float vcy = H * 0.64f + shy;
+            float hor = H * 0.34f;
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    if (y < int(hor)) {
+                        float fy = float(y) / std::max(1.0f, hor);
+                        Color sky = lerp_col({0.02f, 0.02f, 0.05f}, {0.06f, 0.11f, 0.15f}, fy);
+                        sky = sky + Color{0.45f, 0.65f, 0.90f} * (l_flash * 0.65f);
+                        cv.set_px(x, y, sky);
+                    } else {
+                        // Perspective-foreshortened polar coordinates for whirlpool spiral!
+                        float dx = (x - vcx) / (W * 0.45f);
+                        float dy = (y - vcy) / (H * 0.22f);
+                        float r  = std::sqrt(dx*dx + dy*dy);
+                        float ang = std::atan2(dy, dx);
+                        float spiral = std::sin(ang * 5.0f + 10.5f / (r + 0.28f) - t * 6.2f);
+                        float foam   = smoothstep(0.55f, 0.98f, spiral) * smoothstep(0.10f, 0.45f, r) * (1.0f - smoothstep(1.2f, 1.8f, r));
+                        float abyss  = smoothstep(0.08f, 0.85f, r);
+                        Color sea = lerp_col({0.005f, 0.02f, 0.04f}, {0.03f, 0.18f, 0.24f}, abyss);
+                        sea = lerp_col(sea, {0.72f, 0.90f, 0.95f}, foam * 0.68f);
+                        sea = sea + Color{0.25f, 0.45f, 0.60f} * (l_flash * 0.45f);
+                        cv.set_px(x, y, sea);
+                    }
+                }
+            }
+
+            if (l_flash > 0.05f) {
+                draw_lightning(cv, W*0.20f, 0, W*0.28f, hor + 12, 501u, l_flash);
+                draw_lightning(cv, W*0.80f, 0, W*0.72f, hor + 10, 502u, l_flash);
+            }
+
+            // Black Pearl desperately circling the edge of the maelstrom!
+            float orbit = (t - 51.5f) * 0.35f;
+            float ship_x = W * (0.24f + 0.05f * std::cos(orbit)) + shx;
+            float ship_y = H * 0.56f + std::sin(t * 3.0f) * 3.2f * sc + shy;
+            draw_galleon(cv, ship_x, ship_y, 0.92f * sc, 0.12f * std::sin(t * 2.5f), 1.0f, SHIP_PEARL, t, l_flash);
+
+            // THE KRAKEN!
+            float emerge = smoothstep(51.6f, 53.6f, t);
+            draw_kraken(cv, vcx, H * 0.52f + shy, 1.05f * sc, t, roar, emerge * death_fade);
+
+            // Sonic roar shockwave rings!
+            for (float rt : {54.5f, 59.8f}) {
+                float ra = t - rt;
+                if (ra > 0.0f && ra < 2.2f) {
+                    for (int r_i = 0; r_i < 3; ++r_i) {
+                        float rad = (ra * 42.0f - r_i * 11.0f) * sc;
+                        if (rad > 2.0f) {
+                            cv.draw_ring(vcx, H * 0.50f, rad, 2.2f * sc, {1.0f, 0.42f, 0.15f},
+                                         clampf(1.0f - ra / 2.2f, 0.0f, 1.0f) * 0.65f, true);
+                        }
+                    }
+                }
+            }
+
+            // Massive orange-gold plasma fireball during climax (62.5 - 64.2s)
+            if (t >= 62.5f && t < 64.4f) {
+                float bf = (t - 62.5f) / 1.9f;
+                float br = (10.0f + bf * 44.0f) * sc;
+                float bi = (1.0f - bf) * (1.0f - bf);
+                cv.glow_circle(vcx, H * 0.50f, br * 1.4f, {1.0f, 0.42f, 0.06f}, bi * 1.4f);
+                cv.glow_circle(vcx, H * 0.50f, br * 0.75f, {1.0f, 0.92f, 0.50f}, bi * 1.3f);
+                cv.draw_ring(vcx, H * 0.50f, br * 1.2f, 3.5f * sc, {1.0f, 0.78f, 0.25f}, bi * 0.9f, true);
+            }
+
+            float cap_a = smoothstep(52.0f, 53.2f, t) * (1.0f - smoothstep(57.2f, 58.4f, t));
+            draw_text_centered(cv, "RELEASE THE KRAKEN!", H * 0.12f, std::max(1, int(std::round(W / 115.0f))),
+                               {1.0f, 0.60f, 0.25f}, {0.95f, 0.12f, 0.15f}, cap_a);
+            float b_a = smoothstep(62.2f, 62.8f, t) * (1.0f - smoothstep(64.6f, 65.4f, t));
+            draw_text_centered(cv, "HELLO BEASTIE!", H * 0.14f, std::max(1, int(std::round(W / 115.0f))),
+                               {1.0f, 0.98f, 0.65f}, {1.0f, 0.42f, 0.05f}, b_a);
+        }
+
+        // =====================================================================
+        // ACT 6 (65.5 - 76.5s): THE GREEN FLASH — CARIBBEAN SUNSET HORIZON
+        // =====================================================================
+        else if (t < 76.5f) {
+            act_title = "ACT VI : BRING ME THAT HORIZON - THE GREEN FLASH";
+            float u = (t - 65.5f) / 11.0f;
+            float hor = H * 0.58f;
+
+            // Legendary emerald GREEN FLASH peaking at 69.2s!
+            float green_flash = std::exp(-std::pow((t - 69.3f) / 1.15f, 2.0f));
+            float sun_x = W * 0.52f;
+            float sun_y = lerpf(hor - 14.0f * sc, hor + 5.0f * sc, smoothstep(0.0f, 0.65f, u));
+            float sun_r = 14.0f * sc;
+
+            // Painterly sunset sky gradient + emerald flash wash!
+            for (int y = 0; y < int(hor); ++y) {
+                float fy = float(y) / std::max(1.0f, hor);
+                Color top_c = lerp_col({0.07f, 0.04f, 0.18f}, {0.02f, 0.03f, 0.10f}, smoothstep(0.4f, 1.0f, u));
+                Color mid_c = lerp_col({0.58f, 0.16f, 0.30f}, {0.22f, 0.08f, 0.22f}, smoothstep(0.4f, 1.0f, u));
+                Color hor_c = lerp_col({1.00f, 0.54f, 0.14f}, {0.55f, 0.24f, 0.14f}, smoothstep(0.5f, 1.0f, u));
+                Color sky = (fy < 0.55f) ? lerp_col(top_c, mid_c, fy / 0.55f) : lerp_col(mid_c, hor_c, (fy - 0.55f) / 0.45f);
+                // Green flash horizon radiance!
+                float g_band = std::exp(-std::pow((1.0f - fy) / 0.38f, 2.0f));
+                sky = lerp_col(sky, {0.10f, 1.0f, 0.52f}, green_flash * g_band * 0.72f);
+                for (int x = 0; x < W; ++x) cv.set_px(x, y, sky);
+            }
+
+            // Early evening stars emerging at top
+            for (const auto& s : stars) {
+                if (s.y < 0.38f) {
+                    int sx = int(s.x * W), sy = int(s.y * hor);
+                    float tw = (0.5f + 0.5f * std::sin(t * 2.5f + s.ph)) * smoothstep(0.35f, 0.95f, u);
+                    cv.add_px(sx, sy, {0.95f, 0.92f, 1.0f}, s.b * tw);
+                }
+            }
+
+            // Setting Sun clipped above horizon
+            if (sun_y - sun_r < hor) {
+                int x0 = std::max(0, int(sun_x - sun_r - 2));
+                int x1 = std::min(W - 1, int(sun_x + sun_r + 2));
+                int y0 = std::max(0, int(sun_y - sun_r - 2));
+                int y1 = std::min(int(hor) - 1, int(sun_y + sun_r + 2));
+                for (int y = y0; y <= y1; ++y) {
+                    for (int x = x0; x <= x1; ++x) {
+                        float d = std::hypot(x - sun_x, y - sun_y) / sun_r;
+                        if (d < 1.0f) {
+                            Color sc_sun = lerp_col({1.0f, 0.96f, 0.65f}, {1.0f, 0.55f, 0.14f}, d * d);
+                            sc_sun = lerp_col(sc_sun, {0.35f, 1.0f, 0.65f}, green_flash * 0.85f);
+                            cv.set_px(x, y, sc_sun);
+                        }
+                    }
+                }
+            }
+            // Legendary emerald horizon ray burst during Green Flash!
+            if (green_flash > 0.03f) {
+                cv.glow_circle(sun_x, hor, 42.0f * sc, {0.10f, 1.0f, 0.50f}, green_flash * 0.95f);
+                cv.draw_thick_line(0, hor, float(W), hor, 3.2f * sc, {0.35f, 1.0f, 0.68f}, green_flash * 0.88f, true);
+            }
+
+            // Calm glittering Caribbean ocean with mirror sun/emerald reflection!
+            for (int y = int(hor); y < H; ++y) {
+                float fy = (y - hor) / std::max(1.0f, H - hor);
+                for (int x = 0; x < W; ++x) {
+                    float rip = std::sin(x * 0.10f + t * 2.1f + fy * 22.0f) * std::cos(x * 0.045f - t * 1.2f);
+                    Color sea = lerp_col({0.14f, 0.12f, 0.22f}, {0.02f, 0.05f, 0.12f}, fy);
+                    float ref_x = (x - sun_x + rip * 4.5f) / (sun_r * (0.9f + fy * 2.8f));
+                    float glint = std::exp(-ref_x * ref_x * 2.2f) * (0.55f + 0.45f * std::max(0.0f, rip));
+                    Color ref_col = lerp_col({1.0f, 0.68f, 0.22f}, {0.15f, 1.0f, 0.58f}, green_flash * 0.85f);
+                    sea = sea + ref_col * (glint * (0.95f - fy * 0.35f));
+                    cv.set_px(x, y, sea);
+                }
+            }
+
+            // Gliding seabirds across the sunset
+            for (int b = 0; b < 5; ++b) {
+                float bx = std::fmod(W * (0.15f + b * 0.16f) + (t - 65.5f) * (6.5f + b * 1.1f), float(W));
+                float by = H * (0.20f + 0.06f * std::sin(b * 2.3f)) + std::sin(t * 2.0f + b) * 2.0f;
+                float flap = std::sin(t * 7.5f + b * 1.4f) * 2.2f * sc;
+                cv.draw_thick_line(bx - 3.2f*sc, by + flap, bx, by, 0.9f, {0.08f, 0.04f, 0.08f}, 0.9f);
+                cv.draw_thick_line(bx, by, bx + 3.2f*sc, by + flap, 0.9f, {0.08f, 0.04f, 0.08f}, 0.9f);
+            }
+
+            // Black Pearl sailing peacefully into the sunset horizon!
+            float px = lerpf(W * 0.26f, W * 0.54f, u);
+            float psc = lerpf(1.10f, 0.62f, u) * sc;
+            float py = hor + lerpf(9.0f, 1.5f, u) * sc + std::sin(t * 1.6f) * 1.0f;
+            draw_galleon(cv, px, py, psc, std::sin(t * 1.2f) * 0.025f, 1.0f, SHIP_SILHOUETTE, t, green_flash * 0.4f);
+
+            float cap_a = smoothstep(68.2f, 69.4f, t) * (1.0f - smoothstep(74.8f, 76.2f, t));
+            draw_text_centered(cv, "NOW... BRING ME THAT HORIZON.", H * 0.16f, std::max(1, int(std::round(W / 155.0f))),
+                               lerp_col({1.0f, 0.94f, 0.58f}, {0.45f, 1.0f, 0.72f}, green_flash),
+                               lerp_col({0.95f, 0.48f, 0.14f}, {0.10f, 0.75f, 0.45f}, green_flash), cap_a);
+        }
+
+        // =====================================================================
+        // ACT 7 (76.5 - 86.0s+): GRAND FINALE — JOLLY ROGER & CREDITS
+        // =====================================================================
+        else {
+            act_title = "FINALE : SAVVY?";
+            float u = clampf((t - 76.5f) / 9.5f, 0.0f, 1.0f);
+            float fade_in  = smoothstep(76.5f, 78.2f, t);
+            float fade_out = 1.0f - smoothstep(84.2f, 86.0f, t);
+            float vis = fade_in * fade_out;
+
+            // Deep starry twilight over calm horizon
+            for (int y = 0; y < H; ++y) {
+                float fy = float(y) / H;
+                Color bg = lerp_col({0.01f, 0.015f, 0.045f}, {0.04f, 0.025f, 0.055f}, fy);
+                for (int x = 0; x < W; ++x) cv.set_px(x, y, bg);
+            }
+            for (const auto& s : stars) {
+                int sx = int(s.x * W), sy = int(s.y * H * 1.5f);
+                float tw = 0.5f + 0.5f * std::sin(t * 3.0f + s.ph);
+                cv.add_px(sx, sy, {0.95f, 0.92f, 0.80f}, s.b * tw * 0.85f * vis);
+            }
+
+            // Golden embers drifting gently upward
+            if (rng.frand() < 0.75f && vis > 0.1f) {
+                ps.spawn(rng.range(W*0.1f, W*0.9f), float(H), rng.range(-6, 6), rng.range(-22, -8),
+                         rng.range(1.2f, 2.5f), rng.range(0.7f, 1.4f), {1.0f, 0.78f, 0.24f}, true, 0.0f);
+            }
+
+            // Grand Jolly Roger Crest!
+            float j_sc = (1.18f + bass * 0.08f) * sc;
+            cv.glow_circle(W * 0.50f, H * 0.42f, 30.0f * sc, {0.95f, 0.62f, 0.15f}, 0.28f * vis);
+            draw_jolly_roger(cv, W * 0.50f, H * 0.42f, j_sc, t, false, vis);
+
+            int t_sc = std::max(1, int(std::round(W / 125.0f)));
+            draw_text_centered(cv, "PIRATES OF THE CARIBBEAN", H * 0.11f, t_sc,
+                               {1.0f, 0.95f, 0.58f}, {0.88f, 0.48f, 0.08f}, vis);
+            draw_text_centered(cv, "SAVVY?", H * 0.78f, t_sc,
+                               {1.0f, 0.90f, 0.42f}, {0.85f, 0.35f, 0.08f}, smoothstep(78.0f, 79.4f, t) * fade_out);
+            draw_text_centered(cv, "C++20 TRUECOLOR ENGINE + PYTHON DSP ORCHESTRA", H * 0.91f, 1,
+                               {0.72f, 0.84f, 0.96f}, {0.42f, 0.58f, 0.78f}, smoothstep(79.0f, 80.5f, t) * fade_out);
+            (void)u;
+        }
+
+        // Update & render particles on top of scene
+        ps.update_and_draw(cv, dt);
+
+        // Global screen flash overlay (thunder / climax / interactive cannon)
+        if (flash_white > 0.01f) {
+            float fw = clampf(flash_white, 0.0f, 0.85f);
+            for (size_t i = 0; i < cv.r.size(); ++i) {
+                cv.r[i] = lerpf(cv.r[i], 1.0f, fw);
+                cv.g[i] = lerpf(cv.g[i], 0.97f, fw);
+                cv.b[i] = lerpf(cv.b[i], 0.92f, fw);
+            }
+        }
+
+        // =====================================================================
+        // SERIALIZE FRAME TO SYNCHRONIZED 24-BIT TRUECOLOR ANSI BUFFER
+        // =====================================================================
+        out_buf.clear();
+        out_buf.append("\x1b[?2026h\x1b[H");
+
+        // Top cinematic letterbox bar (Row 1)
+        out_buf.append("\x1b[48;2;8;10;16m\x1b[38;2;245;198;72m");
+        char top_l[160], top_r[96];
+        std::snprintf(top_l, sizeof(top_l), "  \xe2\x98\xa0  %s", act_title.c_str());
+        std::snprintf(top_r, sizeof(top_r), "[SPACE: CANNON | Q: EXIT]  %02d:%02d / 01:26  %2.0f FPS  ",
+                      int(t)/60, int(t)%60, fps_smooth);
+        int tl_vis = int(act_title.size()) + 6;
+        int tr_vis = int(std::strlen(top_r));
+        out_buf.append(top_l);
+        int pad = cols - tl_vis - tr_vis;
+        if (pad > 0) out_buf.append(size_t(pad), ' ');
+        out_buf.append("\x1b[38;2;150;175;205m");
+        out_buf.append(top_r);
+        out_buf.append("\r\n");
+
+        // Main Half-Block Canvas (Rows 2 .. rows-2)
+        uint32_t last_fg = 0xFFFFFFFFu, last_bg = 0xFFFFFFFFu;
+        int cell_rows = H / 2;
+        for (int cy_r = 0; cy_r < cell_rows; ++cy_r) {
+            size_t row_top = size_t(cy_r * 2) * W;
+            size_t row_bot = size_t(cy_r * 2 + 1) * W;
+            for (int x = 0; x < W; ++x) {
+                uint8_t tr = to_u8(cv.r[row_top + x]);
+                uint8_t tg = to_u8(cv.g[row_top + x]);
+                uint8_t tb = to_u8(cv.b[row_top + x]);
+                uint8_t br = to_u8(cv.r[row_bot + x]);
+                uint8_t bg = to_u8(cv.g[row_bot + x]);
+                uint8_t bb = to_u8(cv.b[row_bot + x]);
+                uint32_t fg = (uint32_t(tr) << 16) | (uint32_t(tg) << 8) | tb;
+                uint32_t bgk = (uint32_t(br) << 16) | (uint32_t(bg) << 8) | bb;
+                if (fg != last_fg) {
+                    out_buf.append("\x1b[38;2;");
+                    append_u8(out_buf, tr); out_buf.push_back(';');
+                    append_u8(out_buf, tg); out_buf.push_back(';');
+                    append_u8(out_buf, tb); out_buf.push_back('m');
+                    last_fg = fg;
+                }
+                if (bgk != last_bg) {
+                    out_buf.append("\x1b[48;2;");
+                    append_u8(out_buf, br); out_buf.push_back(';');
+                    append_u8(out_buf, bg); out_buf.push_back(';');
+                    append_u8(out_buf, bb); out_buf.push_back('m');
+                    last_bg = bgk;
+                }
+                out_buf.append("\xe2\x96\x80"); // ▀
+            }
+            out_buf.append("\r\n");
+        }
+
+        // Bottom Cinematic Bar 1: Live 24-Band Golden Audio Spectrum!
+        static const char* BARS[9] = {" ", "\xe2\x96\x81", "\xe2\x96\x82", "\xe2\x96\x83",
+                                      "\xe2\x96\x84", "\xe2\x96\x85", "\xe2\x96\x86", "\xe2\x96\x87", "\xe2\x96\x88"};
+        out_buf.append("\x1b[48;2;8;10;16m\x1b[38;2;140;160;185m  AUDIO SPECTRUM  ");
+        int spec_w = std::min(cols - 26, 96);
+        for (int i = 0; i < spec_w; ++i) {
+            int bi = (i * 24) / std::max(1, spec_w);
+            float v = clampf(smooth_bands[bi], 0.0f, 1.0f);
+            int lv = clampf(v * 8.0f, 0.0f, 8.0f);
+            uint8_t sr_c = to_u8(lerpf(0.25f, 1.0f, v));
+            uint8_t sg_c = to_u8(lerpf(0.55f, 0.85f, 1.0f - v * 0.4f));
+            uint8_t sb_c = to_u8(lerpf(0.85f, 0.15f, v));
+            out_buf.append("\x1b[38;2;");
+            append_u8(out_buf, sr_c); out_buf.push_back(';');
+            append_u8(out_buf, sg_c); out_buf.push_back(';');
+            append_u8(out_buf, sb_c); out_buf.push_back('m');
+            out_buf.append(BARS[lv]);
+        }
+        int rem1 = cols - 18 - spec_w;
+        if (rem1 > 0) out_buf.append(size_t(rem1), ' ');
+        out_buf.append("\r\n");
+
+        // Bottom Cinematic Bar 2: Timeline Progress Bar with Act Markers
+        out_buf.append("\x1b[48;2;8;10;16m\x1b[38;2;245;198;72m  VOYAGE  [");
+        int bar_w = std::max(10, cols - 16);
+        int filled = int(clampf(t / TOTAL_DUR, 0.0f, 1.0f) * bar_w);
+        for (int i = 0; i < bar_w; ++i) {
+            if (i < filled) out_buf.append("\xe2\x96\x88");
+            else if (i == filled) out_buf.append("\x1b[38;2;255;255;255m\xe2\x97\x86\x1b[38;2;60;72;90m");
+            else out_buf.append("\xe2\x94\x80");
+        }
+        out_buf.append("\x1b[38;2;245;198;72m]   ");
+        out_buf.append("\x1b[0m\x1b[?2026l");
+
+        // Single atomic write
+        const char* p = out_buf.data();
+        size_t left = out_buf.size();
+        while (left > 0) {
+            ssize_t wr = write(STDOUT_FILENO, p, left);
+            if (wr <= 0) break;
+            p += wr;
+            left -= size_t(wr);
+        }
+
+        // Cap at ~60 FPS
+        auto elapsed = std::chrono::steady_clock::now() - now;
+        auto target = std::chrono::microseconds(16667);
+        if (elapsed < target) {
+            std::this_thread::sleep_for(target - elapsed);
+        }
+    }
+
+    if (g_audio_pid > 0) {
+        kill(g_audio_pid, SIGTERM);
+        waitpid(g_audio_pid, nullptr, WNOHANG);
+    }
+    return 0;
+}
