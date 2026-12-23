@@ -219,6 +219,78 @@ def sfx_kraken_roar(dur=4.2, vel=1.0):
     sig = lowpass(growl * 0.8 + gurgle * 0.65, 950, 2) * env
     return np.tanh(sig * 1.6) * vel * 0.90
 
+def sfx_kraken_chomp(vel=1.0, seed=101):
+    """Visceral wet jaw-snap + wooden rum-barrel splinter crunch + chitin fang clack."""
+    local_rng = np.random.default_rng(seed)
+    dur = 0.28
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+
+    # 1) Meaty jaw-slam sub thud (140 Hz -> 36 Hz)
+    f_thud = 36.0 + 104.0 * np.exp(-t * 30.0)
+    thud = np.sin(2.0 * np.pi * np.cumsum(f_thud) / SR) * np.exp(-t * 20.0)
+    thud *= np.minimum(1.0, t / 0.004)
+
+    # 2) Crisp chitin/fang bite clack (upper mid bone snap right on closure)
+    fang_ring = (np.sin(2.0 * np.pi * 1720.0 * t) * 0.6
+                 + np.sin(2.0 * np.pi * 2840.0 * t) * 0.45
+                 + np.sin(2.0 * np.pi * 4120.0 * t) * 0.30) * np.exp(-t * 70.0)
+    fang_ring *= np.minimum(1.0, t / 0.0015)
+
+    # 3) Staggered oak barrel-stave splinter impulses (cuts cleanly through Act V brass!)
+    impulses = np.zeros(n, dtype=np.float64)
+    burst_times = np.sort(local_rng.uniform(0.0, 0.11, 10))
+    for k, bt in enumerate(burst_times):
+        idx = int(bt * SR)
+        if idx < n:
+            amp = (0.75 + 0.55 * local_rng.random()) * np.exp(-bt * 11.0)
+            w_len = min(int(0.018 * SR), n - idx)
+            tw = np.arange(w_len) / SR
+            impulses[idx:idx+w_len] += local_rng.standard_normal(w_len) * amp * np.exp(-tw * 180.0)
+    crunch = bandpass(impulses, 950, 4800, 2) * 2.2
+
+    # 4) Sloppy wet squelch (mid-high slap sweeping down into bubbly mid-low cavity)
+    wn = local_rng.standard_normal(n)
+    wet_hi = bandpass(wn, 1050, 3200, 2) * np.minimum(1.0, t / 0.006) * np.exp(-t * 28.0)
+    wet_lo = bandpass(wn, 260, 920, 2) * np.minimum(1.0, t / 0.018) * np.exp(-np.maximum(0.0, t - 0.025) * 16.0)
+    bubble_am = 0.40 + 0.60 * (np.sin(2.0 * np.pi * 36.0 * t + 1.8 * np.sin(2.0 * np.pi * 9.0 * t)) ** 2)
+    squelch = (wet_hi * 0.85 + wet_lo * 1.15) * bubble_am
+
+    # Smooth tail fade to avoid any click
+    fade = np.minimum(1.0, (dur - t) / 0.03)
+    sig = (thud * 1.15 + fang_ring * 0.42 + crunch * 1.25 + squelch * 0.95) * fade
+    return np.tanh(sig * 1.45) * vel * 0.88
+
+def sfx_kraken_gulp(vel=1.0, seed=202):
+    """Two-stage wet throat swallow/gulp dropping in pitch right into a pressurized pre-boom hiss."""
+    local_rng = np.random.default_rng(seed)
+    dur = 0.24
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+
+    # 1) Resonant wet gullet pitch drop (two-stage glug-GULP contour)
+    f_glug = 56.0 + 225.0 * np.exp(-t * 17.5) + 42.0 * np.sin(2.0 * np.pi * 16.0 * t) * np.exp(-t * 9.0)
+    ph = 2.0 * np.pi * np.cumsum(f_glug) / SR
+    body = np.tanh(1.8 * (np.sin(ph) + 0.55 * np.sin(2.0 * ph) + 0.25 * np.sin(3.0 * ph)))
+    gulp_env = np.minimum(1.0, t / 0.012) * (0.45 + 0.55 * np.sin(np.pi * np.clip(t / 0.19, 0.0, 1.0)) ** 0.7)
+    gulp_env *= (1.0 - 0.55 * np.exp(-((t - 0.072) / 0.016) ** 2))  # distinct swallow dip!
+    gulp_env *= np.clip((dur - t) / 0.025, 0.0, 1.0)
+
+    # 2) Liquid slosh shifting downward from oral cavity to stomach
+    wn = local_rng.standard_normal(n)
+    x_fade = np.clip(t / 0.16, 0.0, 1.0)
+    slosh_hi = bandpass(wn, 620, 1850, 2) * (1.0 - x_fade)
+    slosh_lo = bandpass(wn, 160, 620, 2) * (0.35 + 0.65 * x_fade)
+    slosh_mod = 0.35 + 0.65 * np.abs(np.sin(2.0 * np.pi * 21.0 * t))
+    slosh = (slosh_hi * 0.90 + slosh_lo * 1.35) * slosh_mod * gulp_env
+
+    # 3) Brief rising pressurized choke/fuse sizzle leading directly into the 62.50s detonation
+    sizzle = bandpass(wn, 2000, 5600, 2) * (np.clip((t - 0.06) / 0.16, 0.0, 1.0) ** 2) * 0.55
+    sizzle *= np.clip((dur - t) / 0.010, 0.0, 1.0)
+
+    sig = (body * gulp_env * 0.95 + slosh * 1.05 + sizzle)
+    return np.tanh(sig * 1.35) * vel * 0.86
+
 def sfx_splash(vel=0.6):
     n = int(1.3 * SR)
     t = np.arange(n) / SR
@@ -426,6 +498,11 @@ add_stereo(bus_sfx, 54.5, sfx_kraken_roar(4.2, vel=1.00), pan=-0.15)
 add_stereo(bus_sfx, 59.8, sfx_kraken_roar(4.0, vel=1.05), pan=0.15)
 add_stereo(bus_sfx, 57.5, sfx_thunder(3.5, vel=0.95), pan=-0.35)
 
+# Wet barrel-snatch chomps & throat gulp locked to pirates_show.cpp (61.88s, 62.22s -> 62.50s detonation)
+add_stereo(bus_sfx, 61.88, sfx_kraken_chomp(vel=1.05, seed=101), pan=-0.12)
+add_stereo(bus_sfx, 62.22, sfx_kraken_chomp(vel=1.18, seed=102), pan=0.06)
+add_stereo(bus_sfx, 62.26, sfx_kraken_gulp(vel=1.15, seed=202),  pan=0.00)
+
 add_stereo(bus_sfx, 62.5, sfx_cannon(vel=1.10), pan=-0.25)
 add_stereo(bus_sfx, 62.7, sfx_cannon(vel=1.05), pan=0.25)
 add_stereo(bus_perc, 62.6, synth_cymbal(3.5, vel=0.90), pan=0.0)
@@ -486,6 +563,7 @@ mix[:, 0] = highpass(mix[:, 0], 26, 2)
 mix[:, 1] = highpass(mix[:, 1], 26, 2)
 
 peak_raw = np.max(np.abs(mix))
+print(f'peak_raw={peak_raw:.4f}')
 if peak_raw > 1e-6:
     mix = mix / (peak_raw * 0.62)
     mix = np.tanh(mix) * 0.91
