@@ -792,10 +792,10 @@ static float storm_swell_scroll(float x_px, float sc, float scroll, float base_y
 
     // Primary oceanic swell (broad flat troughs, sharp crests leaning forward/LEFT)
     const float p1 = (u + scroll) * 0.056f + phase_off;
-    // Secondary harmonic moving slower per deep-water dispersion sqrt(k1/k2) ~ 0.74-0.80
-    const float p2 = (u + scroll * 0.78f) * 0.102f + phase_off * 1.63f + 1.35f;
-    // Gentle forward-propagating wind wave (NO opposing -scroll term!)
-    const float p3 = (u + scroll * 0.66f) * 0.158f + phase_off * 2.41f + 0.68f;
+    // Secondary & wind harmonics locked close to primary phase speed (unidirectional wave train,
+    // minimal beat-envelope bobbing so eyes smoothly track each swell across the frame!)
+    const float p2 = (u + scroll * 0.88f) * 0.102f + phase_off * 1.63f + 1.35f;
+    const float p3 = (u + scroll * 0.82f) * 0.158f + phase_off * 2.41f + 0.68f;
 
     // -cos(p) peaks upward (min y) at p=0; -k_sharp*cos(2p) sharpens crest & widens trough;
     // +k_lean*sin(2p) steepens the LEFT plunging front face relative to the trailing back slope!
@@ -852,8 +852,8 @@ static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
     // This breaks the "paste contorting to follow the silhouette" artifact completely.
     const float y_plane_ref = base_y + y_shake - amp * 2.15f - 10.0f * sc;
     // Slow wind-induced surface drift (orbital drift << phase velocity `scroll`!)
-    const float wx_surface_drift = scroll * 0.015f;
-    const float wz_surface_drift = -t * (0.045f + 0.025f * chop_k);
+    const float wx_surface_drift = scroll * 0.055f;
+    const float wz_surface_drift = -t * (0.055f + 0.030f * chop_k);
 
     // Precompute floating-point wave profile, slope, sharp crest factor & co-moving breaking packet
     std::vector<float> wy_f(W), slope_x(W), crest_f(W), break_life(W);
@@ -930,16 +930,18 @@ static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
             float n_fine = wp.n_fine;
 
             // 2) High-contrast 3D Wave Slope + Deep World-Water Trough Shading
-            float trough_occ = std::pow(world_depth, 0.72f);
-            float micro_lit  = clampf((n_rip - 0.5f) * 0.58f + (n_glt - 0.5f) * 0.34f, -0.40f, 0.44f);
+            float trough_occ = std::pow(world_depth, 0.82f);
+            float micro_lit  = clampf((n_rip - 0.5f) * 0.54f + (n_glt - 0.5f) * 0.30f, -0.36f, 0.40f);
             float facet      = smoothstep(0.32f, 0.78f, n_rip * 0.55f + n_glt * 0.45f);
-            Color col = lerp_col(st.body_col, st.deep_col, clampf(trough_occ * 0.88f + (1.0f - face_tilt) * 0.40f, 0.0f, 1.0f));
-            col = col * clampf(0.42f + 0.86f * face_tilt + micro_lit * 0.72f, 0.14f, 1.48f);
+            // Upper traveling shoulder catches sky light while deep trough drops rich & dark
+            float crest_lit  = clampf(0.48f + 0.92f * face_tilt + 0.34f * std::exp(-dy_sc * 0.42f) * clampf(cr, 0.0f, 1.2f), 0.18f, 1.72f);
+            Color col = lerp_col(st.body_col, st.deep_col, clampf(trough_occ * 0.78f + (1.0f - face_tilt) * 0.38f, 0.0f, 1.0f));
+            col = col * clampf(crest_lit + micro_lit * 0.65f, 0.16f, 1.65f);
 
-            // 3) Tight Backlit Subsurface Scattering strictly inside thin upper plunging crests
-            if (st.sss_intensity > 0.01f && dy_sc < 3.8f && cr > 0.22f) {
-                float sss_thin = std::exp(-dy_sc * 0.90f) * smoothstep(0.22f, 0.95f, cr);
-                col = col + st.sss_col * (sss_thin * st.sss_intensity * (0.48f + 0.62f * facet));
+            // 3) Crisp Backlit Subsurface Scattering glowing through the plunging upper swell shoulder
+            if (st.sss_intensity > 0.01f && dy_sc < 5.4f && cr > 0.14f) {
+                float sss_thin = std::exp(-dy_sc * 0.58f) * smoothstep(0.14f, 0.88f, cr);
+                col = col + st.sss_col * (sss_thin * st.sss_intensity * (0.78f + 0.72f * facet));
             }
 
             // 4) Crisp Band-Limited Specular Glints (calm swells stay silky-smooth, storm swells glint cleanly)
@@ -953,46 +955,45 @@ static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
             col = col + st.sky_spec_col * (st.sky_spec_amt * (0.20f + 1.85f * spec_tot));
             col = col + extra_l * ((1.0f - world_depth * 0.54f) * (0.46f + 0.82f * wet_band));
 
-            // Razor-thin sky/moonlight wet silhouette rim right along the wave crest top
-            if (dy_sc < 1.05f) {
-                float rim_edge = (1.0f - dy_sc / 1.05f) * clampf(0.36f + 0.64f * cr, 0.0f, 1.0f);
-                col = col + st.sky_spec_col * (rim_edge * (0.22f + st.sky_spec_amt * 0.62f));
+            // Crisp sky/moonlight wet silhouette rim tracing every rolling wave crest
+            if (dy_sc < 1.35f) {
+                float rim_edge = (1.0f - dy_sc / 1.35f) * clampf(0.45f + 0.65f * cr, 0.0f, 1.0f);
+                col = col + st.sky_spec_col * (rim_edge * (0.30f + st.sky_spec_amt * 0.78f));
             }
 
-            // 5) World-Anchored Breaking Foam Lace + Thin Tumbling Crest Lip!
-            //    The white lace pattern lives in FIXED world-plane coordinates (wx_pl, z_pl) —
-            //    it does NOT bend up and down with wy_f[x]! Waves glide over & leave flat lace behind.
+            // 5) World-Anchored Breaking Foam Lace + Crisp Tumbling Whitecap Lip!
+            //    The lacy web lives in FIXED world-plane coordinates (wx_pl, z_pl) — zero paste warp!
+            //    Strong whitecaps along the active plunging shoulder anchor eye-tracking to crest motion.
             if (st.foam_intensity > 0.01f) {
-                float active  = clampf(cr * (0.56f + 0.60f * bl), 0.0f, 1.38f);
-                float front_w = clampf(0.84f - sl * 0.56f, 0.36f, 1.18f);
+                float active  = clampf(cr * (0.64f + 0.58f * bl), 0.0f, 1.45f);
+                float front_w = clampf(0.90f - sl * 0.62f, 0.42f, 1.24f);
 
-                // Persistent world-water foam lattice (covers lower body lightly as flat ambient wind-streaks too!)
                 float lace_fbm = sample_foam_lace_aa(wp.wx_pl, wp.z_pl, wp.dx_dx_px, wp.dz_dy_px,
                                                      1.05f, 3.85f, phase_off * 11.3f + 3.7f);
                 float lace_v   = 1.0f - std::fabs(lace_fbm * 2.0f - 1.0f);
 
-                // Thin turbulent crest lip tracking the breaking crest ridge
-                float lip_h = (0.85f + 1.30f * lace_fbm) * clampf(active * 1.08f, 0.0f, 1.25f);
-                float lip = (dy_sc < lip_h && active > 0.24f)
-                    ? smoothstep(0.28f, 0.72f, active + (lace_fbm - 0.5f) * 0.36f)
-                      * front_w * smoothstep(0.0f, 1.0f, 1.0f - dy_sc / std::max(0.20f, lip_h))
+                // Pronounced churning whitecap lip right along active crests (clean visual anchor!)
+                float lip_h = (1.15f + 1.55f * lace_fbm) * clampf(active * 1.15f, 0.0f, 1.35f);
+                float lip = (dy_sc < lip_h && active > 0.18f)
+                    ? smoothstep(0.20f, 0.62f, active + (lace_fbm - 0.5f) * 0.34f)
+                      * front_w * smoothstep(0.0f, 1.0f, 1.0f - dy_sc / std::max(0.22f, lip_h))
                     : 0.0f;
-                if (dy_sc >= lip_h && dy_sc < lip_h + 1.15f && active > 0.45f) {
-                    col = col * 0.66f; // crisp overhang shadow under breaking curl
+                if (dy_sc >= lip_h && dy_sc < lip_h + 1.35f && active > 0.40f) {
+                    col = col * 0.60f; // crisp overhang shadow beneath the curling whitecap
                 }
 
-                // Trailing aerated web in world-plane space: strongest in troughs/behind active swells,
-                // PLUS sparse broken flat wind-lace on the open dark face so water has rich real-world depth!
-                float crest_wake = clampf(1.0f - dy_sc / std::max(0.30f, (1.4f + active * active * 5.2f) * st.foam_intensity), 0.0f, 1.0f);
-                float wake_mask  = crest_wake * (0.45f + 0.55f * crest_wake) * smoothstep(0.24f, 0.68f, active);
-                float ambient_w  = (0.08f + 0.16f * chop_sp) * (1.0f - world_depth * 0.45f) * (0.45f + 0.55f * bl);
-                float lace_th    = clampf(0.68f - (wake_mask * 0.28f + ambient_w * 0.10f), 0.36f, 0.78f);
-                float lace_mask  = smoothstep(lace_th, 0.90f, lace_v * (0.80f + 0.32f * n_fine));
-                float streaks    = lace_mask * clampf(wake_mask * 0.92f + ambient_w * 0.55f, 0.0f, 1.0f);
+                // Trailing frothy web strongest immediately beneath the moving crest (subdued ambient lace
+                // on the open face so stationary surface veins never compete with traveling crests!)
+                float crest_wake = clampf(1.0f - dy_sc / std::max(0.30f, (1.8f + active * active * 6.0f) * st.foam_intensity), 0.0f, 1.0f);
+                float wake_mask  = crest_wake * (0.50f + 0.50f * crest_wake) * smoothstep(0.18f, 0.62f, active);
+                float ambient_w  = (0.04f + 0.09f * chop_sp) * (1.0f - world_depth * 0.55f) * (0.45f + 0.55f * bl);
+                float lace_th    = clampf(0.70f - (wake_mask * 0.30f + ambient_w * 0.08f), 0.36f, 0.80f);
+                float lace_mask  = smoothstep(lace_th, 0.88f, lace_v * (0.82f + 0.30f * n_fine));
+                float streaks    = lace_mask * clampf(wake_mask * 0.96f + ambient_w * 0.38f, 0.0f, 1.0f);
 
-                float foam_a = clampf((lip * 1.00f + streaks * 0.85f) * st.foam_intensity, 0.0f, 0.95f);
+                float foam_a = clampf((lip * 1.10f + streaks * 0.82f) * st.foam_intensity, 0.0f, 0.97f);
                 if (foam_a > 0.01f) {
-                    float curl_lit = clampf(0.82f + 0.24f * face_tilt - 0.12f * clampf(dy_sc - 0.9f, 0.0f, 1.0f), 0.64f, 1.08f);
+                    float curl_lit = clampf(0.88f + 0.22f * face_tilt - 0.10f * clampf(dy_sc - 1.1f, 0.0f, 1.0f), 0.68f, 1.10f);
                     Color f_col = st.foam_col * curl_lit + extra_l * 0.36f;
                     col = lerp_col(col, f_col, foam_a);
                 }
@@ -2934,11 +2935,11 @@ int main(int argc, char** argv) {
             float hor = lerpf(H * 0.585f, H * 0.555f, smoothstep5(6.4f, 12.4f, t));
 
             // Weighted oceanic phase-integrated scroll speeds (monotonic parallax: far slow -> near fast)
-            wscroll_bg0  += lerpf( 7.0f, 15.0f, storm) * dt;
-            wscroll_bg1  += lerpf(10.0f, 21.0f, storm) * dt;
-            wscroll_ship += lerpf(13.0f, 26.0f, storm) * dt;
-            wscroll_fg0  += lerpf(15.0f, 31.0f, storm) * dt;
-            wscroll_fg1  += lerpf(19.0f, 39.0f, storm) * dt;
+            wscroll_bg0  += lerpf( 7.5f, 17.5f, storm) * dt;
+            wscroll_bg1  += lerpf(10.5f, 24.5f, storm) * dt;
+            wscroll_ship += lerpf(13.0f, 30.0f, storm) * dt;
+            wscroll_fg0  += lerpf(16.0f, 37.0f, storm) * dt;
+            wscroll_fg1  += lerpf(20.0f, 46.0f, storm) * dt;
             // Water surface glides subtly toward the viewer as the camera dollies forward into the storm
             cam_dolly_z  += (0.045f + 0.085f * storm) * dt;
 
@@ -3141,10 +3142,10 @@ int main(int argc, char** argv) {
             }
             if (t > 11.8f) {
                 float cap_a = smoothstep(12.0f, 13.2f, t) * (1.0f - smoothstep(16.8f, 18.0f, t));
-                draw_text_centered(cv, "HOIST THE COLOURS!", H * 0.13f, std::max(1, int(std::round(W / 120.0f))),
+                draw_text_centered(cv, "HOIST THE COLOURS!", H * 0.105f, std::max(1, int(std::round(W / 145.0f))),
                                    {1.0f, 0.90f, 0.45f}, {0.88f, 0.42f, 0.10f}, cap_a);
                 float q_a = smoothstep(18.8f, 19.8f, t) * (1.0f - smoothstep(23.2f, 24.2f, t));
-                draw_text_centered(cv, "DRINK UP ME HEARTIES, YO HO!", H * 0.13f, std::max(1, int(std::round(W / 160.0f))),
+                draw_text_centered(cv, "DRINK UP ME HEARTIES, YO HO!", H * 0.105f, std::max(1, int(std::round(W / 160.0f))),
                                    {0.85f, 0.95f, 1.0f}, {0.45f, 0.72f, 0.95f}, q_a);
             }
         }
