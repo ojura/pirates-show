@@ -1007,69 +1007,111 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
 
 // 3D Rotating Aztec Gold Medallion (Act 3)
 static void draw_aztec_coin(Canvas& cv, float cx, float cy, float R, float t, float curse_mix) {
-    float spin = t * 1.85f;
+    float spin = t * 1.65f;
     float cs = std::cos(spin);
     float abs_cs = std::fabs(cs);
-    float rx = std::max(2.2f, R * abs_cs);
-    float rim_thick = R * 0.14f * std::fabs(std::sin(spin));
+    float rx = std::max(2.6f, R * abs_cs);
+    float rim_thick = R * 0.16f * std::fabs(std::sin(spin));
 
-    Color gold_hi  = lerp_col({1.0f, 0.88f, 0.34f}, {0.38f, 1.0f, 0.78f}, curse_mix * 0.75f);
-    Color gold_mid = lerp_col({0.82f, 0.58f, 0.12f}, {0.14f, 0.55f, 0.48f}, curse_mix * 0.75f);
-    Color gold_lo  = lerp_col({0.34f, 0.20f, 0.04f}, {0.04f, 0.20f, 0.22f}, curse_mix * 0.75f);
+    Color gold_hi   = lerp_col({1.00f, 0.94f, 0.48f}, {0.55f, 1.00f, 0.88f}, curse_mix * 0.78f);
+    Color gold_mid  = lerp_col({0.84f, 0.56f, 0.10f}, {0.16f, 0.58f, 0.50f}, curse_mix * 0.78f);
+    Color gold_lo   = lerp_col({0.26f, 0.13f, 0.02f}, {0.03f, 0.16f, 0.18f}, curse_mix * 0.78f);
+    Color gold_deep = lerp_col({0.10f, 0.045f, 0.008f},{0.01f, 0.06f, 0.07f}, curse_mix * 0.78f);
 
-    cv.glow_circle(cx, cy, R * 1.7f, gold_hi, 0.32f + 0.25f * curse_mix);
+    cv.glow_circle(cx, cy, R * 1.55f, gold_hi, 0.24f + 0.25f * curse_mix);
+
+    // Heightmap function for the iconic Aztec Medallion relief
+    auto coin_height = [](float fx, float fy) -> float {
+        float r = std::sqrt(fx * fx + fy * fy);
+        float ang = std::atan2(fy, fx);
+        float h = 0.0f;
+        // Raised outer bevel rim + 20 Aztec calendar sun notches
+        if (r > 0.84f) h += 0.65f * (0.55f + 0.45f * std::cos(ang * 20.0f));
+        // Recessed circular channel
+        if (r > 0.70f && r <= 0.84f) h -= 0.42f;
+        // Inner beaded sunburst ring
+        if (r > 0.60f && r <= 0.70f) h += 0.55f * (0.5f + 0.5f * std::cos(ang * 16.0f));
+        // Subtle radial Mayan/Aztec glyphs in mid-field
+        if (r > 0.48f && r <= 0.60f) h += 0.25f * std::cos(ang * 8.0f) - 0.18f;
+
+        // Bold sculpted Aztec skull centerpiece!
+        float cranium = std::sqrt((fx / 0.36f) * (fx / 0.36f) + ((fy + 0.12f) / 0.34f) * ((fy + 0.12f) / 0.34f));
+        float jaw     = (std::fabs(fx) < 0.23f && fy > 0.06f && fy < 0.46f) ? 0.0f : 1.0f;
+        float cheekL  = std::sqrt(((fx + 0.22f) / 0.16f) * ((fx + 0.22f) / 0.16f) + ((fy - 0.05f) / 0.14f) * ((fy - 0.05f) / 0.14f));
+        float cheekR  = std::sqrt(((fx - 0.22f) / 0.16f) * ((fx - 0.22f) / 0.16f) + ((fy - 0.05f) / 0.14f) * ((fy - 0.05f) / 0.14f));
+        if (cranium < 1.0f || jaw < 0.5f || cheekL < 1.0f || cheekR < 1.0f) {
+            float dome = clampf(1.0f - std::min(cranium, 1.0f) * 0.55f, 0.35f, 1.0f);
+            h = 0.72f * dome;
+            // Deep recessed eye sockets
+            float eyeL = std::sqrt(((fx + 0.14f) / 0.115f) * ((fx + 0.14f) / 0.115f) + ((fy + 0.08f) / 0.12f) * ((fy + 0.08f) / 0.12f));
+            float eyeR = std::sqrt(((fx - 0.14f) / 0.115f) * ((fx - 0.14f) / 0.115f) + ((fy + 0.08f) / 0.12f) * ((fy + 0.08f) / 0.12f));
+            if (eyeL < 1.0f || eyeR < 1.0f) h = -0.85f;
+            // Triangular nasal cavity
+            if (std::fabs(fx) < 0.075f * (1.0f - clampf((0.12f - fy) / 0.18f, 0.0f, 0.8f)) && fy > 0.03f && fy < 0.19f) {
+                h = -0.78f;
+            }
+            // Grinning vertical teeth slits along lower jaw
+            if (std::fabs(fx) < 0.20f && fy > 0.25f && fy < 0.43f) {
+                float tooth = std::cos(fx * 58.0f);
+                if (tooth < -0.25f || std::fabs(fy - 0.34f) < 0.025f) h = -0.65f;
+            }
+        }
+        return h;
+    };
 
     int x0 = std::max(0, int(cx - R - rim_thick - 2));
-    int x1 = std::min(cv.W-1, int(cx + R + rim_thick + 2));
+    int x1 = std::min(cv.W - 1, int(cx + R + rim_thick + 2));
     int y0 = std::max(0, int(cy - R - 2));
-    int y1 = std::min(cv.H-1, int(cy + R + 2));
+    int y1 = std::min(cv.H - 1, int(cy + R + 2));
+    float eps = 0.045f;
 
     for (int y = y0; y <= y1; ++y) {
         float dy = (y + 0.5f - cy) / R;
         if (std::fabs(dy) > 1.0f) continue;
-        float half_h = std::sqrt(1.0f - dy*dy);
+        float half_h = std::sqrt(1.0f - dy * dy);
         for (int x = x0; x <= x1; ++x) {
             float dx_raw = x + 0.5f - cx;
-            // Coin edge (extruded thickness when viewed obliquely)
             float face_x = dx_raw / rx;
-            if (face_x*face_x + dy*dy <= 1.0f) {
-                float r2 = face_x*face_x + dy*dy;
-                float r  = std::sqrt(r2);
-                float ang = std::atan2(dy, face_x);
-                // Embossed Aztec radial notches + inner skull relief
-                float notches = (r > 0.76f && r < 0.94f) ? (0.5f + 0.5f * std::cos(ang * 16.0f)) : 0.0f;
-                float ring    = (std::fabs(r - 0.74f) < 0.045f) ? 1.0f : 0.0f;
-                // Embossed skull center
-                float sk_d = std::sqrt((face_x/0.40f)*(face_x/0.40f) + ((dy+0.06f)/0.44f)*((dy+0.06f)/0.44f));
-                float eyeL = std::sqrt(((face_x+0.15f)/0.11f)*((face_x+0.15f)/0.11f) + ((dy+0.04f)/0.11f)*((dy+0.04f)/0.11f));
-                float eyeR = std::sqrt(((face_x-0.15f)/0.11f)*((face_x-0.15f)/0.11f) + ((dy+0.04f)/0.11f)*((dy+0.04f)/0.11f));
-                float relief = notches * 0.35f + ring * 0.45f;
-                if (sk_d < 1.0f) relief += (eyeL < 1.0f || eyeR < 1.0f) ? -0.45f : 0.42f;
-                // Specular glint sweeping across the spinning face
-                float spec = std::pow(clampf(std::cos(spin * 2.0f + face_x * 1.4f - dy * 0.9f), 0.0f, 1.0f), 4.0f);
-                float shade = clampf(0.42f + 0.38f * abs_cs + relief * 0.35f + spec * 0.65f, 0.05f, 1.25f);
-                Color col = shade < 0.55f
-                    ? lerp_col(gold_lo, gold_mid, shade / 0.55f)
-                    : lerp_col(gold_mid, gold_hi, clampf((shade - 0.55f) / 0.65f, 0.0f, 1.0f));
+            float r2 = face_x * face_x + dy * dy;
+            if (r2 <= 1.0f) {
+                float h0 = coin_height(face_x, dy);
+                float hx = coin_height(face_x + eps, dy) - h0;
+                float hy = coin_height(face_x, dy + eps) - h0;
+                // Surface normal from finite-difference relief + metallic lighting
+                float nx = clampf(-hx * 1.45f + face_x * 0.25f, -0.95f, 0.95f);
+                float ny = clampf(-hy * 1.45f + dy * 0.25f, -0.95f, 0.95f);
+                float nz = std::sqrt(std::max(0.08f, 1.0f - clampf(nx * nx + ny * ny, 0.0f, 0.92f)));
+                // Overhead-left key light sweeping with spin
+                float lx = -0.45f * cs - 0.30f, ly = -0.60f, lz = 0.68f;
+                float ndotl = clampf(nx * lx + ny * ly + nz * lz, 0.0f, 1.3f);
+                float spec = std::pow(clampf(ndotl, 0.0f, 1.0f), 7.0f) * (0.45f + 0.55f * abs_cs);
+                float ao = clampf(0.55f + 0.45f * h0, 0.12f, 1.15f);
+                float shade = clampf((0.18f + 0.72f * ndotl) * ao + spec * 0.75f, 0.0f, 1.35f);
+
+                Color col;
+                if (shade < 0.28f)      col = lerp_col(gold_deep, gold_lo,  shade / 0.28f);
+                else if (shade < 0.66f) col = lerp_col(gold_lo,   gold_mid, (shade - 0.28f) / 0.38f);
+                else                    col = lerp_col(gold_mid,  gold_hi,  clampf((shade - 0.66f) / 0.58f, 0.0f, 1.0f));
                 cv.set_px(x, y, col);
             } else if (std::fabs(dx_raw) <= rx * half_h + rim_thick) {
-                float rim_shade = 0.35f + 0.45f * std::fabs(std::cos(dy * 9.0f));
-                cv.set_px(x, y, lerp_col(gold_lo, gold_mid, rim_shade));
+                // Milled notched metallic gold coin edge
+                float rim_shade = 0.25f + 0.55f * std::fabs(std::cos(dy * 14.0f));
+                cv.set_px(x, y, lerp_col(gold_deep, gold_mid, rim_shade));
             }
         }
     }
 }
 
-// Crisp 4-point diamond specular glint for gold, jewels, and wet highlights
+// Razor-crisp 4-point diamond specular glint for gold, jewels, and wet highlights
 static void draw_star_glint(Canvas& cv, float cx, float cy, float rad, const Color& col, float alpha) {
     if (alpha <= 0.02f || rad < 0.8f) return;
-    cv.glow_circle(cx, cy, rad * 0.75f, col, alpha * 0.55f);
-    cv.draw_thick_line(cx - rad, cy, cx + rad, cy, std::max(0.7f, rad * 0.20f), col, alpha * 0.90f, true);
-    cv.draw_thick_line(cx, cy - rad, cx, cy + rad, std::max(0.7f, rad * 0.20f), col, alpha * 0.90f, true);
-    float d = rad * 0.45f;
-    cv.draw_thick_line(cx - d, cy - d, cx + d, cy + d, std::max(0.55f, rad * 0.14f), col, alpha * 0.55f, true);
-    cv.draw_thick_line(cx - d, cy + d, cx + d, cy - d, std::max(0.55f, rad * 0.14f), col, alpha * 0.55f, true);
-    cv.fill_circle(cx, cy, std::max(0.7f, rad * 0.24f), {1.0f, 0.99f, 0.94f}, alpha, true);
+    cv.glow_circle(cx, cy, rad * 0.55f, col, alpha * 0.35f);
+    cv.draw_thick_line(cx - rad, cy, cx + rad, cy, 0.65f, col, alpha * 0.82f, true);
+    cv.draw_thick_line(cx, cy - rad, cx, cy + rad, 0.65f, col, alpha * 0.82f, true);
+    float d = rad * 0.38f;
+    cv.draw_thick_line(cx - d, cy - d, cx + d, cy + d, 0.45f, col, alpha * 0.42f, true);
+    cv.draw_thick_line(cx - d, cy + d, cx + d, cy - d, 0.45f, col, alpha * 0.42f, true);
+    cv.fill_circle(cx, cy, std::min(1.05f, std::max(0.55f, rad * 0.18f)), {1.0f, 0.99f, 0.94f}, alpha * 0.92f, true);
 }
 
 // AAA Isla de Muerta Treasure Cavern Hoard:
@@ -1170,8 +1212,8 @@ static void draw_treasure_hoard(Canvas& cv, float sc, float t, float curse, floa
 
     // 2) Carved Stone Aztec Pedestal & Overflowing Chest of Cortez in the center!
     {
-        float ped_y = H * 0.745f;
-        float ped_w = 17.5f * sc, ped_h = 8.5f * sc;
+        float ped_y = H * 0.785f;
+        float ped_w = 19.5f * sc, ped_h = 8.8f * sc;
         Color stone_dark = lerp_col({0.14f, 0.11f, 0.09f}, {0.04f, 0.13f, 0.14f}, curse * 0.8f);
         Color stone_hi   = lerp_col({0.34f, 0.27f, 0.20f}, {0.14f, 0.36f, 0.38f}, curse * 0.8f);
         // Stepped stone altar block
@@ -1331,9 +1373,9 @@ static void draw_treasure_hoard(Canvas& cv, float sc, float t, float curse, floa
     Color glint_col = lerp_col({1.0f, 0.96f, 0.72f}, {0.72f, 1.0f, 0.94f}, curse * 0.75f);
     for (int g = 0; g < 14; ++g) {
         float pulse = std::pow(0.5f + 0.5f * std::sin(t * 3.1f + glint_pos[g][2]), 4.0f);
-        if (pulse > 0.12f) {
+        if (pulse > 0.18f) {
             draw_star_glint(cv, W * glint_pos[g][0], H * glint_pos[g][1],
-                            (2.2f + 2.8f * pulse) * sc, glint_col, pulse * 0.95f);
+                            (1.5f + 1.9f * pulse) * sc, glint_col, pulse * 0.85f);
         }
     }
 
@@ -1426,30 +1468,31 @@ static void draw_kraken_tentacle(Canvas& cv, const KrakenTentacle& td,
 
     float light_side = (td.base_x < 0.0f) ? -1.0f : 1.0f;
 
-    // Pass 1: Deep abyssal shadow silhouette & muscular body core
+    // Pass 1A: Continuous full-spine abyssal shadow silhouette (zero segment-joint banding!)
+    for (int s = 0; s < SEGS; ++s) {
+        cv.draw_thick_line(sx[s], sy[s], sx[s + 1], sy[s + 1], sr[s] * 2.18f, skin_abyss, death_fade * 0.98f);
+    }
+    // Pass 1B: Continuous muscular flesh core shifted smoothly toward the storm key light
     for (int s = 0; s < SEGS; ++s) {
         float f = float(s) / SEGS;
-        float r0 = sr[s];
-        // Slight scale/mottling along skin
-        float mottle = 0.5f + 0.5f * std::sin(f * 26.0f + td.phase * 3.0f);
-        Color body_c = lerp_col(skin_dark, skin_mid, 0.25f + 0.55f * f + 0.20f * mottle);
-        // Dark underside rim for volumetric cylindrical separation
-        cv.draw_thick_line(sx[s], sy[s], sx[s + 1], sy[s + 1], r0 * 2.15f, skin_abyss, death_fade * 0.96f);
-        // Main muscular flesh core shifted slightly toward light
-        float ox = nx_v[s] * r0 * 0.16f * light_side;
-        float oy = ny_v[s] * r0 * 0.16f * light_side;
-        cv.draw_thick_line(sx[s] + ox, sy[s] + oy, sx[s + 1] + ox, sy[s + 1] + oy, r0 * 1.75f, body_c, death_fade);
-        // Wet slimy highlight ridge + lightning specular sheen
-        float hx = nx_v[s] * r0 * 0.44f * light_side;
-        float hy = ny_v[s] * r0 * 0.44f * light_side;
-        cv.draw_thick_line(sx[s] + hx, sy[s] + hy, sx[s + 1] + hx, sy[s + 1] + hy,
-                           std::max(0.8f, r0 * 0.62f), skin_hi, death_fade * 0.78f);
-        cv.draw_thick_line(sx[s] + hx * 1.15f, sy[s] + hy * 1.15f, sx[s + 1] + hx * 1.15f, sy[s + 1] + hy * 1.15f,
-                           std::max(0.55f, r0 * 0.24f), wet_spec, death_fade * (0.42f + 0.52f * l_flash));
-
-        // Subtle glowing abyssal bioluminescent markings flaring during roar!
+        float r0 = sr[s], r1 = sr[s + 1];
+        float mottle = 0.5f + 0.5f * std::sin(f * 18.0f + td.phase * 3.0f);
+        Color body_c = lerp_col(skin_dark, skin_mid, 0.28f + 0.52f * f + 0.16f * mottle);
+        float ox0 = nx_v[s] * r0 * 0.15f * light_side, oy0 = ny_v[s] * r0 * 0.15f * light_side;
+        float ox1 = nx_v[s + 1] * r1 * 0.15f * light_side, oy1 = ny_v[s + 1] * r1 * 0.15f * light_side;
+        cv.draw_thick_line(sx[s] + ox0, sy[s] + oy0, sx[s + 1] + ox1, sy[s + 1] + oy1, r0 * 1.72f, body_c, death_fade);
+    }
+    // Pass 1C: Continuous wet highlight ridge, lightning sheen & roaring bioluminescent veins
+    for (int s = 0; s < SEGS; ++s) {
+        float r0 = sr[s], r1 = sr[s + 1];
+        float hx0 = nx_v[s] * r0 * 0.42f * light_side, hy0 = ny_v[s] * r0 * 0.42f * light_side;
+        float hx1 = nx_v[s + 1] * r1 * 0.42f * light_side, hy1 = ny_v[s + 1] * r1 * 0.42f * light_side;
+        cv.draw_thick_line(sx[s] + hx0, sy[s] + hy0, sx[s + 1] + hx1, sy[s + 1] + hy1,
+                           std::max(0.75f, r0 * 0.56f), skin_hi, death_fade * 0.72f);
+        cv.draw_thick_line(sx[s] + hx0 * 1.12f, sy[s] + hy0 * 1.12f, sx[s + 1] + hx1 * 1.12f, sy[s + 1] + hy1 * 1.12f,
+                           std::max(0.50f, r0 * 0.22f), wet_spec, death_fade * (0.38f + 0.55f * l_flash));
         if (roar_amt > 0.10f && (s % 4 == 2) && s < SEGS - 4) {
-            cv.glow_circle(sx[s] + ox, sy[s] + oy, r0 * 1.1f, bio_vein, roar_amt * 0.36f * death_fade);
+            cv.glow_circle(sx[s] + hx0 * 0.4f, sy[s] + hy0 * 0.4f, r0 * 1.0f, bio_vein, roar_amt * 0.30f * death_fade);
         }
     }
 
@@ -1606,8 +1649,8 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
         for (int ring = 0; ring < 3; ++ring) {
             int teeth  = (ring == 0) ? 18 : (ring == 1 ? 14 : 10);
             float radf = (ring == 0) ? 0.93f : (ring == 1 ? 0.68f : 0.43f);
-            float tlen = (ring == 0 ? 4.4f : (ring == 1 ? 3.5f : 2.5f)) * sc * (0.90f + 0.25f * roar_amt);
-            float twid = (ring == 0 ? 1.55f : (ring == 1 ? 1.25f : 0.95f)) * sc;
+            float tlen = (ring == 0 ? 3.8f : (ring == 1 ? 3.0f : 2.2f)) * sc * (0.90f + 0.22f * roar_amt);
+            float twid = (ring == 0 ? 1.25f : (ring == 1 ? 1.00f : 0.78f)) * sc;
             float spin = t * (ring == 0 ? 0.35f : (ring == 1 ? -0.55f : 0.85f));
             Color fang_base = lerp_col({0.46f, 0.22f, 0.18f}, {0.72f, 0.62f, 0.48f}, ring == 0 ? 0.55f : 0.35f);
             Color fang_tip  = {0.98f, 0.94f, 0.84f};
@@ -1667,11 +1710,19 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
         // Wet specular catchlight + furious outer glare
         cv.fill_circle(ex - s * 1.1f * sc, eye_y - 0.65f * sc, 0.65f * sc, {1.0f, 0.98f, 0.90f}, death_fade * 0.95f, true);
         cv.glow_circle(ex, eye_y, (8.5f + 6.5f * roar_amt) * sc, {1.0f, 0.28f, 0.04f}, (0.48f + 0.55f * roar_amt) * death_fade);
-        // Heavy armored furrowed brow ridge overhanging the eye!
-        cv.draw_thick_line(ex - s * 4.8f * sc, eye_y - 0.6f * sc, ex + s * 4.2f * sc, eye_y - 3.6f * sc,
-                           2.4f * sc, {0.06f, 0.02f, 0.06f}, death_fade * 0.96f);
-        cv.draw_thick_line(ex - s * 4.4f * sc, eye_y - 1.2f * sc, ex + s * 4.0f * sc, eye_y - 4.1f * sc,
-                           1.0f * sc, {0.42f, 0.16f, 0.25f}, death_fade * 0.85f);
+        // Organic sculpted chitinous orbital hood (natural predatory recess, not cartoon lines)
+        std::vector<std::pair<float,float>> hood = {
+            {ex - s * 4.6f * sc, eye_y - 0.2f * sc},
+            {ex - s * 2.0f * sc, eye_y - 1.9f * sc},
+            {ex + s * 1.6f * sc, eye_y - 2.9f * sc},
+            {ex + s * 4.6f * sc, eye_y - 2.0f * sc},
+            {ex + s * 3.8f * sc, eye_y - 4.4f * sc},
+            {ex - s * 0.6f * sc, eye_y - 4.2f * sc},
+            {ex - s * 4.2f * sc, eye_y - 2.2f * sc},
+        };
+        cv.fill_poly(hood, {0.11f, 0.032f, 0.095f}, death_fade * 0.94f);
+        cv.draw_thick_line(ex - s * 3.6f * sc, eye_y - 2.2f * sc, ex + s * 3.2f * sc, eye_y - 4.0f * sc,
+                           0.95f * sc, {0.46f, 0.18f, 0.28f}, death_fade * 0.72f);
     }
 }
 
@@ -2220,18 +2271,37 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Flickering cavern wall torches (warm amber bounce pools that dim as ghostly moonlight takes over)
+            // Flickering cavern wall torches with tapered dancing flame tongues & iron brazier sconces
             for (int side = -1; side <= 1; side += 2) {
                 float tx = W * (side < 0 ? 0.11f : 0.89f);
-                float ty = H * 0.46f;
-                float t_str = (1.0f - curse * 0.65f) * torch_flick;
-                // Torch sconce bracket
-                cv.draw_thick_line(tx, ty + 2.0f * sc, tx, ty + 11.0f * sc, std::max(1.1f, 1.5f * sc), {0.16f, 0.10f, 0.06f}, 0.95f);
-                // Multi-layered flickering flame
-                float sway = std::sin(t * 14.0f + side * 2.0f) * 1.1f * sc;
-                cv.glow_circle(tx + sway * 0.4f, ty - 1.0f * sc, 26.0f * sc, {0.95f, 0.42f, 0.08f}, 0.32f * t_str);
-                cv.glow_circle(tx + sway * 0.6f, ty - 1.5f * sc,  9.5f * sc, {1.00f, 0.78f, 0.22f}, 0.65f * t_str);
-                cv.fill_circle(tx + sway,        ty - 2.0f * sc,  2.1f * sc, {1.00f, 0.96f, 0.72f}, 0.92f * t_str, true);
+                float ty = H * 0.47f;
+                float t_str = (1.0f - curse * 0.62f) * torch_flick;
+                // Wall bracket + iron torch handle + flared cup
+                cv.draw_thick_line(tx - side * 5.0f * sc, ty + 7.0f * sc, tx, ty + 5.5f * sc, 1.2f * sc, {0.12f, 0.09f, 0.07f}, 0.95f);
+                cv.draw_thick_line(tx, ty + 1.5f * sc, tx, ty + 12.5f * sc, 1.6f * sc, {0.18f, 0.11f, 0.06f}, 0.98f);
+                cv.draw_thick_line(tx - 2.2f * sc, ty + 1.6f * sc, tx + 2.2f * sc, ty + 1.6f * sc, 1.4f * sc, {0.26f, 0.18f, 0.10f}, 0.98f);
+                // Warm cavern wall light bounce
+                float sway1 = std::sin(t * 13.0f + side * 2.0f) * 1.1f * sc;
+                float sway2 = std::cos(t * 19.0f + side * 3.1f) * 1.6f * sc;
+                cv.glow_circle(tx + sway1 * 0.4f, ty - 2.5f * sc, 28.0f * sc, {0.95f, 0.36f, 0.05f}, 0.30f * t_str);
+                // Tapered dancing flame teardrop (outer orange-red -> mid gold -> white-hot core)
+                std::vector<std::pair<float,float>> f_out = {
+                    {tx - 2.3f*sc, ty + 1.2f*sc}, {tx + 2.3f*sc, ty + 1.2f*sc},
+                    {tx + 1.6f*sc + sway1*0.5f, ty - 3.0f*sc},
+                    {tx + sway2, ty - 8.2f*sc - torch_flick * 2.2f * sc},
+                    {tx - 1.6f*sc + sway1*0.5f, ty - 3.0f*sc}
+                };
+                cv.fill_poly(f_out, {0.98f, 0.34f, 0.04f}, 0.92f * t_str);
+                std::vector<std::pair<float,float>> f_mid = {
+                    {tx - 1.5f*sc, ty + 1.0f*sc}, {tx + 1.5f*sc, ty + 1.0f*sc},
+                    {tx + sway1*0.8f, ty - 5.2f*sc - torch_flick * 1.4f * sc}
+                };
+                cv.fill_poly(f_mid, {1.00f, 0.76f, 0.16f}, 0.95f * t_str);
+                cv.fill_circle(tx + sway1 * 0.3f, ty - 0.8f * sc, 1.15f * sc, {1.00f, 0.97f, 0.78f}, 0.95f * t_str, true);
+                if (rng.frand() < 0.25f * t_str) {
+                    ps.spawn(tx + sway1, ty - 4.5f * sc, rng.range(-4, 4), rng.range(-18, -8),
+                             rng.range(0.45f, 0.95f), 0.75f, {1.0f, 0.65f, 0.15f}, true, -3.0f);
+                }
             }
 
             // Multi-shaft Volumetric God-Rays descending through the cavern skylight!
@@ -2259,14 +2329,15 @@ int main(int argc, char** argv) {
             // AAA Multi-tier Treasure Mountains, Chest of Cortez, Artifacts, Jewels & Reflecting Lagoon!
             draw_treasure_hoard(cv, sc, t, curse, torch_flick);
 
-            // Before 30s: Spinning 3D Aztec Medallion! After 30s: transforms into Cursed Emerald Pirate Skull!
+            // Before 30s: Spinning 3D Aztec Medallion hovering above the Chest of Cortez!
+            // After 30s: transforms into Cursed Emerald Pirate Skull!
             if (t < 30.8f) {
-                float coin_r = (19.5f + smooth_bass * 1.2f) * sc * (1.0f - smoothstep(30.1f, 30.8f, t));
-                draw_aztec_coin(cv, W * 0.50f + shx, H * 0.44f + shy, std::max(2.0f, coin_r), t, curse);
+                float coin_r = (16.5f + smooth_bass * 1.1f) * sc * (1.0f - smoothstep(30.1f, 30.8f, t));
+                draw_aztec_coin(cv, W * 0.50f + shx, H * 0.40f + shy, std::max(2.0f, coin_r), t, curse);
             }
             if (curse > 0.05f) {
-                float skull_sc = (1.16f + smooth_bass * 0.08f) * sc * smoothstep(29.8f, 30.8f, t);
-                draw_jolly_roger(cv, W * 0.50f + shx, H * 0.44f + shy, skull_sc, t, true, curse);
+                float skull_sc = (1.02f + smooth_bass * 0.07f) * sc * smoothstep(29.8f, 30.8f, t);
+                draw_jolly_roger(cv, W * 0.50f + shx, H * 0.40f + shy, skull_sc, t, true, curse);
             }
 
             // Floating cursed emerald wisps / golden dust motes
@@ -2277,13 +2348,17 @@ int main(int argc, char** argv) {
             }
 
             if (t < 29.7f) {
-                draw_text_centered(cv, "THE AZTEC GOLD OF CORTEZ", H * 0.12f, std::max(1, int(std::round(W / 145.0f))),
+                draw_text_centered(cv, "THE AZTEC GOLD OF CORTEZ", H * 0.11f, std::max(1, int(std::round(W / 145.0f))),
                                    {1.0f, 0.92f, 0.48f}, {0.82f, 0.48f, 0.08f}, smoothstep(25.2f, 26.2f, t) * (1.0f - smoothstep(28.8f, 29.6f, t)));
             } else {
-                draw_text_centered(cv, "YOU BEST START BELIEVIN' IN GHOST STORIES...", H * 0.11f, std::max(1, int(std::round(W / 195.0f))),
-                                   {0.45f, 1.0f, 0.82f}, {0.12f, 0.65f, 0.60f}, smoothstep(30.4f, 31.4f, t) * (1.0f - smoothstep(35.3f, 36.3f, t)));
-                draw_text_centered(cv, "YOU'RE IN ONE!", H * 0.88f, std::max(1, int(std::round(W / 120.0f))),
-                                   {0.75f, 1.0f, 0.88f}, {0.15f, 0.88f, 0.55f}, smoothstep(31.8f, 32.6f, t) * (1.0f - smoothstep(35.3f, 36.3f, t)));
+                draw_text_centered(cv, "YOU BEST START BELIEVIN' IN GHOST STORIES...", H * 0.10f, std::max(1, int(std::round(W / 195.0f))),
+                                   {0.55f, 1.0f, 0.86f}, {0.15f, 0.72f, 0.64f}, smoothstep(30.4f, 31.4f, t) * (1.0f - smoothstep(35.3f, 36.3f, t)));
+                float q2_a = smoothstep(31.8f, 32.6f, t) * (1.0f - smoothstep(35.3f, 36.3f, t));
+                if (q2_a > 0.02f) {
+                    cv.glow_circle(W * 0.50f, H * 0.87f, 28.0f * sc, {0.02f, 0.16f, 0.14f}, q2_a * 0.5f);
+                    draw_text_centered(cv, "YOU'RE IN ONE!", H * 0.87f, std::max(1, int(std::round(W / 135.0f))),
+                                       {0.85f, 1.0f, 0.94f}, {0.22f, 0.96f, 0.64f}, q2_a);
+                }
             }
         }
 
