@@ -700,19 +700,19 @@ struct ParticleSystem {
     }
 };
 
-// Multi-harmonic asymmetric trochoidal ocean swell with subtle aperiodic chop
+// Multi-harmonic asymmetric trochoidal ocean swell with sharp storm cusps & wind chop
 static float storm_swell_scroll(float x_px, float sc, float scroll, float base_y, float amp,
                                 float phase_off, float chop = 1.0f) {
     float u = x_px / std::max(sc, 0.25f);
-    float p1 = (u + scroll) * 0.042f + phase_off;
-    float p2 = (u + scroll * 1.34f) * 0.071f + phase_off * 1.7f + 1.4f;
-    float p3 = (u - scroll * 0.46f) * 0.145f + 0.6f;
-    float s1 = std::sin(p1) + 0.28f * std::cos(2.0f * p1 - 0.35f);
-    float s2 = (std::sin(p2) + 0.22f * std::cos(2.0f * p2 - 0.30f)) * 0.46f;
-    // Aperiodic organic chop instead of periodic high-freq cosine ripples
-    float n_chop = (vnoise2((u + scroll * 1.2f) * 0.095f + phase_off * 4.1f, phase_off * 2.7f) - 0.5f) * 0.28f * chop;
-    float s3 = std::sin(p3) * 0.10f * chop + n_chop;
-    return base_y + (s1 + s2 + s3) * amp;
+    float p1 = (u + scroll) * 0.050f + phase_off;
+    float p2 = (u + scroll * 1.36f) * 0.092f + phase_off * 1.7f + 1.4f;
+    float p3 = (u - scroll * 0.52f) * 0.185f + 0.6f;
+    // Asymmetric peaked Gerstner-like profile: broad troughs, sharp steepened crests
+    float w1 = std::sin(p1) + 0.30f * std::cos(2.0f * p1 - 0.38f) + 0.09f * std::sin(3.0f * p1 - 0.4f) * clampf(chop, 0.0f, 1.2f);
+    float w2 = (std::sin(p2) + 0.24f * std::cos(2.0f * p2 - 0.28f)) * (0.36f + 0.18f * clampf(chop, 0.0f, 1.2f));
+    float n_chop = (vnoise2((u + scroll * 1.15f) * 0.135f + phase_off * 4.1f, phase_off * 2.7f) - 0.5f) * 0.34f * chop;
+    float w3 = std::sin(p3) * 0.13f * chop + n_chop;
+    return base_y + (w1 + w2 + w3) * amp;
 }
 
 [[maybe_unused]] static float storm_swell(float x_px, float sc, float t, float base_y, float amp,
@@ -747,28 +747,34 @@ static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
     const int W = cv.W, H = cv.H;
     if (st.layer_alpha <= 0.005f || W <= 0 || H <= 0) return;
 
-    // Precompute exact floating-point wave profile, slope, curvature & transient breaking state
-    std::vector<float> wy_f(W), slope_x(W), crest_f(W), break_life(W);
+    const float chop_k = clampf(chop, 0.0f, 1.3f);
     const float inv_sc = 1.0f / std::max(0.35f, sc);
+
+    // Precompute floating-point wave profile, slope, sharp crest factor & dynamic breaking packet
+    std::vector<float> wy_f(W), slope_x(W), crest_f(W), break_life(W);
     for (int x = 0; x < W; ++x) {
         wy_f[x] = storm_swell_scroll(float(x), sc, scroll, base_y, amp, phase_off, chop) + y_shake;
     }
-    float inv_amp = 1.0f / std::max(1.0f, amp * 1.35f);
+    float inv_amp = 1.0f / std::max(1.0f, amp * 1.15f);
     for (int x = 0; x < W; ++x) {
         float l4 = wy_f[std::max(0, x - 4)];
         float r4 = wy_f[std::min(W - 1, x + 4)];
         float l2 = wy_f[std::max(0, x - 2)];
         float r2 = wy_f[std::min(W - 1, x + 2)];
         slope_x[x] = (r4 - l4) * 0.125f;
+        // Positive curv = wave peak curving sharply convex upward
         float curv = (l2 + r2 - 2.0f * wy_f[x]);
-        float elev = clampf((base_y + y_shake - wy_f[x]) * inv_amp, -1.0f, 1.4f);
-        // Transient world-space breaking gate: swells only briefly froth when passing a choppy gust,
-        // instead of carrying a frozen patch of foam continuously across the screen!
+        float elev = clampf((base_y + y_shake - wy_f[x]) * inv_amp, -1.0f, 1.5f);
         float ux = float(x) * inv_sc;
-        float world_gust = vnoise2(ux * 0.068f + phase_off * 11.3f, t * 1.15f + phase_off * 5.7f);
-        float phase_surge = vnoise2((ux + scroll * 0.18f) * 0.085f + phase_off * 3.9f, t * 0.90f - phase_off * 2.1f);
-        break_life[x] = smoothstep(0.38f, 0.82f, world_gust * 0.60f + phase_surge * 0.50f);
-        crest_f[x] = clampf((elev * 0.72f + curv * 0.58f * inv_sc) * (0.55f + 0.75f * break_life[x]), 0.0f, 1.35f);
+        // World-space wave-group energy packet: crests break vividly as swells cross active storm gusts,
+        // flash into crisp foaming whitewater, and dissolve back behind the moving peak!
+        float world_gust = vnoise2(ux * 0.055f + phase_off * 11.3f, t * 0.85f + phase_off * 5.7f);
+        float packet     = vnoise2((ux + scroll * 0.24f) * 0.095f + phase_off * 3.9f, t * 0.65f - phase_off * 2.1f);
+        break_life[x]    = smoothstep(0.24f, 0.70f, world_gust * 0.58f + packet * 0.58f);
+        // Steep left-facing plunging front (sl < 0) breaks earlier & taller than smooth rear slope
+        float steep_boost = clampf(-slope_x[x] * 0.38f, -0.10f, 0.34f);
+        float raw_peak = elev * 0.68f + curv * 0.88f * inv_sc + steep_boost;
+        crest_f[x] = clampf(raw_peak * (0.64f + 0.66f * break_life[x]), 0.0f, 1.45f);
     }
 
     for (int x = 0; x < W; ++x) {
@@ -778,23 +784,23 @@ static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
 
         float sl = slope_x[x];
         float cr = crest_f[x];
+        float bl = break_life[x];
         float ux = float(x) * inv_sc;
 
-        // Crisp intermittent ballistic crest splashes: only when a plunging lip (sl < 0.08) peaks sharply
-        // and hits a transient gust burst — falls quickly in parabolic arcs (never torch-smoke trails!)
-        if (ps && st.spindrift_rate > 0.0f && cr > 0.84f && sl < 0.08f && break_life[x] > 0.72f && wy > 2 && wy < H - 4) {
-            float gust_pulse = vnoise2(ux * 0.24f + phase_off * 4.1f, t * 3.8f + phase_off * 1.9f);
-            if (gust_pulse > 0.72f && rng.frand() < st.spindrift_rate * (cr - 0.80f) * 0.24f) {
-                int burst = (rng.frand() < 0.35f) ? 2 : 1;
+        // Crisp intermittent ballistic crest splashes: discrete droplet arcs thrown off breaking peaks
+        // under heavy gravity (falls straight back into the sea — never continuous drifting torch smoke!)
+        if (ps && st.spindrift_rate > 0.0f && cr > 0.60f && sl < 0.06f && bl > 0.48f && wy > 2 && wy < H - 4) {
+            float gust_pulse = vnoise2(ux * 0.26f + phase_off * 4.1f, t * 4.2f + phase_off * 1.9f);
+            if (gust_pulse > 0.64f && rng.frand() < st.spindrift_rate * (cr - 0.54f) * 0.28f) {
+                int burst = 1 + (rng.frand() < 0.45f ? 1 : 0) + (rng.frand() < 0.20f ? 1 : 0);
                 for (int bi = 0; bi < burst; ++bi) {
-                    float spd = (24.0f + 30.0f * cr) * (sc * 0.55f);
-                    // Launch forward/up off the collapsing lip under full gravity so spray arcs cleanly back into the sea
-                    ps->spawn(float(x) + rng.range(-1.0f, 1.0f) * sc, yf + 0.6f,
-                              st.wind_vx * rng.range(0.35f, 0.85f) - rng.range(4.0f, 18.0f),
-                              -rng.range(0.55f, 1.15f) * spd,
-                              rng.range(0.18f, 0.40f), rng.range(0.60f, 1.15f) * (sc * 0.52f),
-                              st.foam_col, false, 155.0f * (sc * 0.52f), 0.75f, 0.024f,
-                              yf + 6.5f * sc, st.particle_layer);
+                    float spd = (28.0f + 34.0f * cr) * (sc * 0.55f);
+                    ps->spawn(float(x) + rng.range(-1.4f, 1.4f) * sc, yf + 0.4f,
+                              st.wind_vx * rng.range(0.25f, 0.70f) - rng.range(6.0f, 22.0f),
+                              -rng.range(0.58f, 1.25f) * spd,
+                              rng.range(0.20f, 0.44f), rng.range(0.55f, 1.15f) * (sc * 0.52f),
+                              st.foam_col, false, 168.0f * (sc * 0.52f), 0.58f, 0.020f,
+                              yf + 7.5f * sc, st.particle_layer);
                 }
             }
         }
@@ -807,67 +813,86 @@ static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
             float dy_sc = std::max(0.0f, dy_px * inv_sc);
             float depth = clampf(dy_px / std::max(1.0f, float(H - wy)), 0.0f, 1.0f);
 
-            // 1) Aperiodic Anisotropic Fluid FBM: wide horizontal liquid swells with perspective broadening
-            //    (NO crossed sine waves -> zero honeycomb/diamond pattern!)
-            float persp = 1.0f / (1.0f + dy_sc * 0.055f);
-            float wx = (ux + scroll * 0.78f) * 0.082f * (0.55f + 0.45f * persp) + phase_off * 5.7f;
-            float wy_n = std::pow(dy_sc, 0.82f) * 0.34f - t * 0.48f + phase_off * 2.3f;
-            float warp = vnoise2(wx * 0.62f + 13.7f, wy_n * 0.58f - t * 0.25f) - 0.5f;
-            float fluid_n = sea_fbm3(wx + warp * 0.75f, wy_n + warp * 0.45f); // smooth 0..1 organic water texture
+            // 1) Crisp Perspective-Stretched Horizontal Ripples (Act I's shimmering liquid DNA!)
+            //    Wide horizontal facets compressed vertically kill the matte "teal paste" look.
+            float p_depth = 0.46f + dy_sc * 0.064f;
+            float r_row   = std::pow(dy_sc + 0.25f, 0.70f) * 2.35f;
+            // Water surface moves more slowly than wave phase velocity (realistic orbital drift)
+            float wx_w = (ux + scroll * 0.42f) / p_depth;
+            float n_rip = vnoise2(wx_w * 0.12f + phase_off * 5.3f, r_row - t * (0.55f + 0.35f * chop_k) + phase_off * 1.7f);
+            float n_glt = vnoise2((ux + scroll * 0.68f) / p_depth * 0.21f - t * 0.34f + phase_off * 8.9f,
+                                  r_row * 1.78f + t * (0.48f + 0.25f * chop_k));
+            float n_fine = vnoise2((ux + scroll * 0.22f) / p_depth * 0.36f + 17.3f,
+                                   r_row * 2.45f - t * 0.78f);
 
-            // 2) Smooth 3D Wave Slope & Trough Occlusion Shading
-            float upper_tilt = std::exp(-dy_sc * 0.16f); // upper wave face tilts toward sky light
-            float face_lit = clampf(0.46f - sl * 0.32f + upper_tilt * 0.22f + (fluid_n - 0.5f) * 0.26f, 0.10f, 1.15f);
-            Color col = lerp_col(st.body_col, st.deep_col, std::pow(depth, 0.74f));
-            col = col * (0.72f + 0.48f * face_lit);
+            // 2) Dramatic 3D Wave Slope & Deep Dark Trough Contrast (kills flat uniform teal!)
+            float trough_occ = std::pow(depth, 0.62f);
+            float slope_lit  = clampf(0.40f - sl * 0.50f + (n_rip - 0.5f) * 0.46f, 0.04f, 1.30f);
+            float facet      = smoothstep(0.30f, 0.76f, n_rip * 0.52f + n_glt * 0.48f);
+            Color col = lerp_col(st.body_col, st.deep_col, clampf(trough_occ * 0.90f + (1.0f - facet) * 0.30f, 0.0f, 1.0f));
+            col = col * (0.38f + 0.94f * slope_lit * (0.64f + 0.54f * facet));
 
-            // 3) Subsurface Scattering (SSS): glowing emerald-turquoise light refracting inside thin upper wave crests
-            if (st.sss_intensity > 0.01f && dy_sc < 8.5f) {
-                float sss_band = std::exp(-dy_sc * 0.34f) * clampf(0.20f + cr * 0.92f, 0.0f, 1.25f);
-                col = col + st.sss_col * (sss_band * st.sss_intensity * (0.78f + 0.34f * fluid_n));
+            // 3) Tight Backlit Subsurface Scattering (strictly thin translucent peaks, NOT flooding whole wave teal!)
+            if (st.sss_intensity > 0.01f && dy_sc < 4.5f && cr > 0.16f) {
+                float sss_thin = std::exp(-dy_sc * 0.76f) * smoothstep(0.16f, 0.92f, cr);
+                col = col + st.sss_col * (sss_thin * st.sss_intensity * (0.52f + 0.68f * facet));
             }
 
-            // 4) Organic Horizontal Glints & Directional Battle/Lightning Reflections
-            float glint = std::pow(clampf(face_lit * (0.45f + 0.75f * fluid_n), 0.0f, 1.0f), 3.6f) * (1.0f - depth * 0.65f);
-            col = col + st.sky_spec_col * (st.sky_spec_amt * (0.22f + 1.05f * glint));
-            col = col + extra_l * ((1.0f - depth * 0.65f) * (0.62f + 0.55f * fluid_n));
+            // 4) Crisp Wet Specular Glints & Lightning/Battle Highlights (matches Act I sparkle sharpness!)
+            float wet_band   = smoothstep(0.40f, 0.82f, n_rip * 0.50f + n_glt * 0.50f);
+            float spark      = std::pow(clampf(n_glt * 0.64f + n_fine * 0.46f, 0.0f, 1.0f), 4.4f);
+            float slope_spec = clampf(0.48f - sl * 0.58f + std::exp(-dy_sc * 0.22f) * 0.46f, 0.08f, 1.28f);
+            float spec_total = (0.16f * wet_band + 0.96f * spark + 0.32f * wet_band * std::exp(-dy_sc * 0.36f))
+                             * slope_spec * (1.0f - depth * 0.58f);
+            col = col + st.sky_spec_col * (st.sky_spec_amt * (0.32f + 1.95f * spec_total));
+            col = col + extra_l * ((1.0f - depth * 0.56f) * (0.48f + 0.85f * wet_band));
 
-            // 5) World-Anchored Surface Foam & Brief Plunging Lip Whitewater:
-            //    As a swell passes left, aerated foam stays behind in world water coords (fx uses slight drift,
-            //    NOT scroll*0.90!) and dissipates quickly instead of sticking statically to the crest.
+            // Subtle bright sky/moonlight wet-edge rim along the very top silhouette of each swell
+            if (dy_sc < 1.20f) {
+                float rim_edge = (1.0f - dy_sc / 1.20f) * clampf(0.42f + 0.58f * cr, 0.0f, 1.0f);
+                col = col + st.sky_spec_col * (rim_edge * (0.24f + st.sky_spec_amt * 0.68f));
+            }
+
+            // 5) Crisp High-Contrast Breaking Whitecap Lip & World-Anchored Lacy Surface Foam Web!
+            //    As each swell sweeps left, frothy aerated lace peels off behind in world coordinates
+            //    (scroll * 0.14f, NOT glued to the crest!) and breaks into sharp white veins over dark water.
             if (st.foam_intensity > 0.01f && dy_sc < 11.0f) {
-                float bl = break_life[x];
-                // Front plunging face (sl < 0) gets tumbling whitewater; back slope (sl > 0) keeps receding surface foam
-                float front_bias = clampf(0.55f - sl * 0.45f, 0.20f, 1.0f);
-                float foam_reach = (0.70f + cr * cr * 5.2f * (0.35f + 0.65f * bl)) * st.foam_intensity;
-                if (dy_sc < foam_reach) {
+                float active = clampf(cr * (0.50f + 0.70f * bl), 0.0f, 1.38f);
+                float front_w = clampf(0.78f - sl * 0.58f, 0.32f, 1.18f);
+                float foam_reach = (1.05f + active * active * 5.6f) * st.foam_intensity;
+                if (dy_sc < foam_reach && active > 0.20f) {
                     float env = 1.0f - dy_sc / std::max(0.25f, foam_reach);
-                    // World-water advection: foam lingers near where the wave broke (scroll * 0.14), not locked to crest!
-                    float fx = (ux + scroll * 0.14f + dy_sc * 0.22f) * 0.28f + warp * 0.95f + phase_off * 9.1f;
-                    float fy = dy_sc * 0.56f + t * 0.32f + warp * 0.55f;
-                    float f_noise = sea_fbm3(fx, fy);
+                    // World-water advection coords so foam lingers behind & fractures organically!
+                    float fx = (ux + scroll * 0.14f + dy_sc * 0.32f) * 0.26f + (n_rip - 0.5f) * 0.65f + phase_off * 9.1f;
+                    float fy = dy_sc * 0.58f + t * 0.30f + (n_glt - 0.5f) * 0.45f;
+                    float f_base = sea_fbm3(fx, fy);
+                    // Ridged cellular webbing (1 - |2n - 1|): produces crisp white ocean foam LACE instead of grey haze!
+                    float lace_v = 1.0f - std::fabs(f_base * 2.0f - 1.0f);
+                    float lace   = smoothstep(0.54f - env * 0.22f, 0.86f, lace_v * (0.74f + 0.46f * n_fine));
 
-                    // Thin tumbling whitecap lip strictly on active plunging crests
-                    float lip_h = (0.55f + 0.95f * f_noise) * clampf(cr * bl, 0.0f, 1.1f);
+                    // Crisp jagged tumbling crest lip right along active peaks
+                    float lip_h = (0.95f + 1.55f * f_base) * clampf(active * 1.12f, 0.0f, 1.28f);
                     float lip = (dy_sc < lip_h)
-                        ? smoothstep(0.42f, 0.92f, cr + (f_noise - 0.5f) * 0.30f) * front_bias * (1.0f - dy_sc / std::max(0.22f, lip_h))
+                        ? smoothstep(0.28f, 0.74f, active + (f_base - 0.5f) * 0.38f)
+                          * front_w * smoothstep(0.0f, 1.0f, 1.0f - dy_sc / std::max(0.22f, lip_h))
                         : 0.0f;
+                    // Subtle crisp dark overhang shadow right beneath the curling white lip gives real 3D thickness
+                    if (dy_sc >= lip_h && dy_sc < lip_h + 1.25f && active > 0.45f) {
+                        col = col * 0.65f;
+                    }
 
-                    // Dissolving aerated surface slick drifting away behind the crest
-                    float streak_thresh = 0.60f - env * 0.14f * clampf(cr, 0.0f, 1.0f);
-                    float streaks = smoothstep(streak_thresh, streak_thresh + 0.22f, f_noise)
-                                  * env * env * smoothstep(0.28f, 0.85f, cr);
-
-                    float foam_a = clampf((lip * 0.92f + streaks * 0.68f) * st.foam_intensity, 0.0f, 0.92f);
-                    if (foam_a > 0.005f) {
-                        float curl_shade = clampf(0.76f + 0.24f * face_lit - 0.10f * clampf(dy_sc - 0.7f, 0.0f, 1.0f), 0.62f, 1.05f);
-                        Color f_col = st.foam_col * curl_shade + extra_l * 0.35f;
+                    // Trailing lacy surface veins dissolving behind the breaking wave
+                    float streaks = lace * env * (0.48f + 0.52f * env) * smoothstep(0.24f, 0.70f, active);
+                    float foam_a = clampf((lip * 1.00f + streaks * 0.82f) * st.foam_intensity, 0.0f, 0.96f);
+                    if (foam_a > 0.01f) {
+                        float curl_lit = clampf(0.84f + 0.24f * slope_lit - 0.14f * clampf(dy_sc - 0.9f, 0.0f, 1.0f), 0.65f, 1.08f);
+                        Color f_col = st.foam_col * curl_lit + extra_l * 0.40f;
                         col = lerp_col(col, f_col, foam_a);
                     }
                 }
             }
 
-            float px_a = st.layer_alpha * ((y == wy) ? clampf(sub_aa, 0.15f, 1.0f) : 1.0f);
+            float px_a = st.layer_alpha * ((y == wy) ? clampf(sub_aa, 0.20f, 1.0f) : 1.0f);
             if (px_a >= 0.995f) cv.set_px(x, y, col);
             else                cv.blend_px(x, y, col, px_a);
         }
@@ -2800,16 +2825,16 @@ int main(int argc, char** argv) {
                     float scroll = (bg_l == 0) ? wscroll_bg0 : wscroll_bg1;
                     float ph     = (bg_l == 0 ? 0.0f : 2.1f);
                     WaveLayerStyle wst{};
-                    wst.deep_col       = (bg_l == 0) ? Color{0.008f, 0.032f, 0.072f} : Color{0.008f, 0.036f, 0.080f};
-                    wst.body_col       = (bg_l == 0) ? Color{0.025f, 0.095f, 0.165f} : Color{0.026f, 0.125f, 0.205f};
-                    wst.sss_col        = {0.06f, 0.42f, 0.48f};
-                    wst.foam_col       = {0.76f, 0.89f, 0.97f};
-                    wst.sky_spec_col   = {0.42f, 0.60f, 0.86f};
-                    wst.sky_spec_amt   = 0.10f + l_flash * 0.55f;
-                    wst.foam_intensity = (bg_l == 0 ? 0.45f : 0.65f) * storm;
-                    wst.sss_intensity  = (bg_l == 0 ? 0.35f : 0.55f) * storm;
+                    wst.deep_col       = (bg_l == 0) ? Color{0.004f, 0.014f, 0.040f} : Color{0.003f, 0.012f, 0.034f};
+                    wst.body_col       = (bg_l == 0) ? Color{0.014f, 0.044f, 0.098f} : Color{0.012f, 0.048f, 0.102f};
+                    wst.sss_col        = {0.04f, 0.28f, 0.38f};
+                    wst.foam_col       = {0.84f, 0.92f, 0.99f};
+                    wst.sky_spec_col   = {0.58f, 0.74f, 0.96f};
+                    wst.sky_spec_amt   = 0.26f + l_flash * 0.62f;
+                    wst.foam_intensity = (bg_l == 0 ? 0.52f : 0.76f) * storm;
+                    wst.sss_intensity  = (bg_l == 0 ? 0.26f : 0.38f) * storm;
                     wst.layer_alpha    = smoothstep(0.05f, 0.55f, storm);
-                    wst.spindrift_rate = (bg_l == 1) ? (0.35f * storm) : 0.0f;
+                    wst.spindrift_rate = (bg_l == 1) ? (0.45f * storm) : 0.0f;
                     wst.wind_vx        = -24.0f * storm;
                     wst.particle_layer = 0;
                     draw_ocean_wave_layer(cv, &ps, rng, sc, scroll, t, by, amp, ph, storm, shy * storm * 0.5f, wst);
@@ -2862,16 +2887,16 @@ int main(int argc, char** argv) {
                     float scroll = (layer == 0) ? wscroll_fg0 : wscroll_fg1;
                     float ph     = (layer == 0 ? 0.8f : 3.4f);
                     WaveLayerStyle wst{};
-                    wst.deep_col       = (layer == 0) ? Color{0.006f, 0.038f, 0.085f} : Color{0.004f, 0.018f, 0.048f};
-                    wst.body_col       = (layer == 0) ? Color{0.024f, 0.140f, 0.220f} : Color{0.016f, 0.105f, 0.175f};
-                    wst.sss_col        = (layer == 0) ? Color{0.08f, 0.55f, 0.58f}    : Color{0.06f, 0.45f, 0.52f};
-                    wst.foam_col       = {0.86f, 0.94f, 0.99f};
-                    wst.sky_spec_col   = {0.46f, 0.66f, 0.92f};
-                    wst.sky_spec_amt   = 0.12f + l_flash * 0.60f;
-                    wst.foam_intensity = (layer == 0 ? 0.85f : 0.95f) * fg_rise;
-                    wst.sss_intensity  = (layer == 0 ? 0.72f : 0.60f) * fg_rise;
+                    wst.deep_col       = (layer == 0) ? Color{0.003f, 0.012f, 0.034f} : Color{0.002f, 0.008f, 0.022f};
+                    wst.body_col       = (layer == 0) ? Color{0.012f, 0.052f, 0.112f} : Color{0.009f, 0.042f, 0.092f};
+                    wst.sss_col        = (layer == 0) ? Color{0.04f, 0.34f, 0.44f}    : Color{0.03f, 0.28f, 0.38f};
+                    wst.foam_col       = {0.90f, 0.95f, 1.00f};
+                    wst.sky_spec_col   = {0.62f, 0.78f, 0.98f};
+                    wst.sky_spec_amt   = 0.28f + l_flash * 0.68f;
+                    wst.foam_intensity = (layer == 0 ? 0.90f : 0.96f) * fg_rise;
+                    wst.sss_intensity  = (layer == 0 ? 0.42f : 0.34f) * fg_rise;
                     wst.layer_alpha    = 1.0f;
-                    wst.spindrift_rate = (layer == 0 ? 0.85f : 1.15f) * storm;
+                    wst.spindrift_rate = (layer == 0 ? 1.05f : 1.35f) * storm;
                     wst.wind_vx        = -32.0f * storm;
                     draw_ocean_wave_layer(cv, &ps, rng, sc, scroll, t, by, amp, ph, storm, shy * storm, wst);
                 }
