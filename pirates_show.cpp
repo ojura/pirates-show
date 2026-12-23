@@ -1894,6 +1894,7 @@ int main(int argc, char** argv) {
     float wscroll_bg0 = 0.0f, wscroll_bg1 = 0.0f;
     float wscroll_ship = 0.0f, wscroll_fg0 = 0.0f, wscroll_fg1 = 0.0f;
     bool storm_drop_hit = false;
+    int prev_scene_id = 0;
     ShipBuoyancy act4_pearl;
     ShipBuoyancy act4_dutch;
     ShipBuoyancy act5_pearl;
@@ -1981,6 +1982,14 @@ int main(int argc, char** argv) {
 
         std::string act_title = "PIRATES OF THE CARIBBEAN";
         std::string subtitle  = "";
+
+        // Clear previous location's leftover particles cleanly on non-continuous location shifts
+        int cur_scene_id = (t < 24.5f) ? 1 : (t < 36.5f) ? 3 : (t < 51.5f) ? 4
+                         : (t < 65.5f) ? 5 : (t < 76.5f) ? 6 : 7;
+        if (prev_scene_id != 0 && cur_scene_id != prev_scene_id) {
+            ps.ps.clear();
+        }
+        prev_scene_id = cur_scene_id;
 
         // =====================================================================
         // ACT 1 -> ACT 2 (0.0 - 24.5s): CONTINUOUS CALM-TO-STORM CAMERA PUSH-IN
@@ -2958,6 +2967,85 @@ int main(int argc, char** argv) {
 
         // Update & render particles on top of scene
         ps.update_and_draw(cv, dt);
+
+        // Choreographed Cinematic Act Transitions (mist veils, storm surge, golden dawn & twilight dips)
+        {
+            // Helper: animated rolling atmospheric veil across a scene boundary
+            auto apply_mist_transition = [&](float t_cut, float half_w, const Color& edge_col, const Color& core_col, float peak_op = 0.96f) {
+                float d = std::fabs(t - t_cut);
+                if (d >= half_w) return;
+                float u = 1.0f - d / half_w;           // 0 at edges -> 1 right at cut
+                float env = u * u * (3.0f - 2.0f * u); // smoothstep peak
+                for (int y = 0; y < H; ++y) {
+                    float fy = float(y) / std::max(1.0f, float(H));
+                    for (int x = 0; x < W; ++x) {
+                        float nx = float(x) / std::max(1.0f, float(W));
+                        // Rolling volumetric mist plumes that close in from the edges and part from the center
+                        float w1 = std::sin(x * 0.055f + t * 2.4f + fy * 3.5f);
+                        float w2 = std::cos(x * 0.11f - t * 3.1f - y * 0.06f) * 0.5f;
+                        float radial = std::hypot((nx - 0.5f) * 1.45f, (fy - 0.5f) * 1.25f);
+                        float mist = clampf(env * (1.18f + 0.16f * (w1 + w2)) + (radial - 0.52f) * (1.0f - env) * 0.55f, 0.0f, 1.0f);
+                        float a = clampf(mist * env * peak_op, 0.0f, 0.98f);
+                        Color mc = lerp_col(core_col, edge_col, clampf(radial * 0.9f, 0.0f, 1.0f));
+                        cv.blend_px(x, y, mc, a);
+                    }
+                }
+            };
+
+            // 0.0s: Smooth opening fade-in from midnight black
+            if (t < 0.85f) {
+                float open_dark = 1.0f - smoothstep(0.0f, 0.85f, t);
+                for (size_t i = 0; i < cv.r.size(); ++i) {
+                    cv.r[i] *= (1.0f - open_dark);
+                    cv.g[i] *= (1.0f - open_dark);
+                    cv.b[i] *= (1.0f - open_dark);
+                }
+            }
+            // 24.5s (Act II Storm -> Act III Isla de Muerta): Dark storm-fog sweeps in & parts with warm cave amber
+            apply_mist_transition(24.5f, 0.85f, {0.015f, 0.025f, 0.045f},
+                                  (t < 24.5f) ? Color{0.03f, 0.06f, 0.09f} : Color{0.10f, 0.05f, 0.02f}, 0.98f);
+            // 36.5s (Act III Cursed Cavern -> Act IV Broadside Battle): Spectral emerald mist -> gunpowder haze
+            apply_mist_transition(36.5f, 0.80f, {0.015f, 0.045f, 0.050f},
+                                  (t < 36.5f) ? Color{0.06f, 0.24f, 0.22f} : Color{0.14f, 0.08f, 0.05f}, 0.96f);
+            // 51.5s (Act IV Broadside -> Act V Release the Kraken!): Squall surge & lightning flash peak
+            apply_mist_transition(51.5f, 0.65f, {0.015f, 0.035f, 0.055f}, {0.16f, 0.28f, 0.38f}, 0.90f);
+            if (std::fabs(t - 51.5f) < 0.25f) {
+                float lf = (1.0f - std::fabs(t - 51.5f) / 0.25f);
+                flash_white = std::max(flash_white, lf * lf * 0.55f);
+            }
+            // 65.5s (Act V Kraken Climax -> Act VI Green Flash Sunset): Storm mist clears into warm Caribbean gold
+            apply_mist_transition(65.5f, 0.95f, {0.05f, 0.05f, 0.09f},
+                                  (t < 65.5f) ? Color{0.12f, 0.16f, 0.20f} : Color{0.34f, 0.16f, 0.10f}, 0.95f);
+            // 76.5s (Act VI Sunset Horizon -> Act VII Grand Finale): Gentle deep-twilight dip into starry crest
+            if (t > 75.3f && t < 76.5f) {
+                float dusk = smoothstep(75.3f, 76.5f, t);
+                for (size_t i = 0; i < cv.r.size(); ++i) {
+                    cv.r[i] = lerpf(cv.r[i], 0.008f, dusk * 0.94f);
+                    cv.g[i] = lerpf(cv.g[i], 0.012f, dusk * 0.94f);
+                    cv.b[i] = lerpf(cv.b[i], 0.035f, dusk * 0.94f);
+                }
+            }
+        }
+
+        // Subtle Filmic Radial Vignette (focuses eye on center drama & enriches deep shadows)
+        {
+            const float inv_hw = 2.0f / std::max(1, W);
+            const float inv_hh = 2.0f / std::max(1, H);
+            for (int y = 0; y < H; ++y) {
+                float ny = (y + 0.5f) * inv_hh - 1.0f;
+                float ny2 = ny * ny;
+                size_t row = size_t(y) * W;
+                for (int x = 0; x < W; ++x) {
+                    float nx = (x + 0.5f) * inv_hw - 1.0f;
+                    float r2 = nx * nx * 0.85f + ny2 * 0.95f;
+                    float vig = 1.0f - clampf((r2 - 0.55f) * 0.30f, 0.0f, 0.34f);
+                    size_t i = row + x;
+                    cv.r[i] *= vig;
+                    cv.g[i] *= vig;
+                    cv.b[i] *= vig;
+                }
+            }
+        }
 
         // Global screen flash overlay (thunder / climax / interactive cannon)
         if (flash_white > 0.01f) {
