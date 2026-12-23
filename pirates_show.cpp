@@ -748,27 +748,28 @@ static void draw_3d_compass(Canvas& cv, float cx, float cy, float R, float t, fl
     // Ambient golden aura
     cv.glow_circle(cx, cy, R * 1.75f, {0.95f, 0.65f, 0.15f}, 0.28f * alpha);
 
-    // Dark obsidian compass face
-    int x0 = std::max(0, int(cx - R*1.15f)), x1 = std::min(cv.W-1, int(cx + R*1.15f));
-    int y0 = std::max(0, int(cy - R*1.15f)), y1 = std::min(cv.H-1, int(cy + R*1.15f));
+    // Dark obsidian compass face with smooth subpixel-antialiased brass bezel
+    float rx_face = R * std::max(0.65f, cyw);
+    float ry_face = R * std::max(0.65f, ct);
+    float aa = 1.25f / std::max(R, 4.0f);
+    int x0 = std::max(0, int(cx - R*1.15f - 2)), x1 = std::min(cv.W-1, int(cx + R*1.15f + 2));
+    int y0 = std::max(0, int(cy - R*1.15f - 2)), y1 = std::min(cv.H-1, int(cy + R*1.15f + 2));
     for (int y = y0; y <= y1; ++y) {
         for (int x = x0; x <= x1; ++x) {
-            float dx = (x + 0.5f - cx) / R;
-            float dy = (y + 0.5f - cy) / (R * std::max(0.5f, ct));
+            float dx = (x + 0.5f - cx) / rx_face;
+            float dy = (y + 0.5f - cy) / ry_face;
             float d = std::sqrt(dx*dx + dy*dy);
-            if (d < 1.0f) {
-                if (d > 0.86f) {
-                    // Brass bezel with metallic specular
-                    float ang = std::atan2(dy, dx);
-                    float spec = 0.55f + 0.45f * std::cos(ang + 0.8f - t * 0.7f);
-                    Color brass = lerp_col({0.48f, 0.32f, 0.08f}, {1.0f, 0.88f, 0.42f}, spec);
-                    cv.blend_px(x, y, brass, alpha);
-                } else {
-                    // Compass dial with subtle radial rings
-                    float sheen = std::exp(-((dx + 0.25f)*(dx + 0.25f) + (dy + 0.25f)*(dy + 0.25f)) * 3.5f);
-                    Color dial = Color{0.05f, 0.07f, 0.12f} + Color{0.25f, 0.35f, 0.45f} * (sheen * 0.5f);
-                    cv.blend_px(x, y, dial, alpha * 0.92f);
-                }
+            float outer_cov = 1.0f - smoothstep(1.0f - aa, 1.0f + aa, d);
+            if (outer_cov > 0.001f) {
+                float bezel_mix = smoothstep(0.85f - aa, 0.85f + aa, d);
+                float ang = std::atan2(dy, dx);
+                float spec = 0.55f + 0.45f * std::cos(ang + 0.8f - t * 0.7f);
+                Color brass = lerp_col({0.48f, 0.32f, 0.08f}, {1.0f, 0.88f, 0.42f}, spec);
+                float sheen = std::exp(-((dx + 0.25f)*(dx + 0.25f) + (dy + 0.25f)*(dy + 0.25f)) * 3.5f);
+                Color dial = Color{0.05f, 0.07f, 0.12f} + Color{0.25f, 0.35f, 0.45f} * (sheen * 0.5f);
+                Color col = lerp_col(dial, brass, bezel_mix);
+                float a_px = lerpf(0.92f, 1.0f, bezel_mix) * outer_cov * alpha;
+                cv.blend_px(x, y, col, a_px);
             }
         }
     }
@@ -1196,6 +1197,7 @@ int main(int argc, char** argv) {
     float shake = 0.0f;
     float flash_white = 0.0f;
     std::array<float, 24> smooth_bands{};
+    float smooth_bass = 0.0f;
 
     int raw_frame = 0;
     const int total_raw_frames = int(TOTAL_DUR * raw_fps);
@@ -1258,6 +1260,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 24; ++i) {
             smooth_bands[i] = std::max(raw_bands[i], smooth_bands[i] * std::exp(-dt * 9.0f));
         }
+        float bass_rate = (bass > smooth_bass) ? 8.0f : 3.5f;
+        smooth_bass = lerpf(smooth_bass, bass, 1.0f - std::exp(-dt * bass_rate));
 
         shake *= std::exp(-dt * 6.5f);
         flash_white *= std::exp(-dt * 7.5f);
@@ -1301,7 +1305,7 @@ int main(int argc, char** argv) {
             }
             // Colossal Full Moon with craters & halo
             float mx = W * 0.74f, my = H * 0.24f, mr = 12.5f * sc;
-            cv.glow_circle(mx, my, mr * 3.8f, {0.42f, 0.58f, 0.85f}, 0.35f + bass * 0.15f);
+            cv.glow_circle(mx, my, mr * 3.8f, {0.42f, 0.58f, 0.85f}, 0.35f + smooth_bass * 0.15f);
             cv.fill_circle(mx, my, mr, {0.93f, 0.95f, 1.0f}, 0.98f);
             cv.fill_circle(mx - mr*0.25f, my - mr*0.18f, mr*0.28f, {0.76f, 0.80f, 0.88f}, 0.45f);
             cv.fill_circle(mx + mr*0.30f, my + mr*0.22f, mr*0.20f, {0.76f, 0.80f, 0.88f}, 0.40f);
@@ -1332,7 +1336,7 @@ int main(int argc, char** argv) {
 
             // 3D Enchanted Golden Compass rising in center
             float comp_a = smoothstep(1.2f, 2.8f, t) * (1.0f - smoothstep(8.2f, 10.2f, t));
-            float comp_r = (16.5f + bass * 2.5f) * sc * (0.85f + 0.15f * smoothstep(1.2f, 3.0f, t));
+            float comp_r = (17.2f + 0.45f * std::sin(t * 1.8f)) * sc * (0.86f + 0.14f * smoothstep(1.2f, 3.0f, t));
             draw_3d_compass(cv, W * 0.50f, H * 0.47f, comp_r, t, comp_a);
 
             // Golden compass sparkles during magic shimmer (4.2s - 7.5s)
@@ -1505,11 +1509,11 @@ int main(int argc, char** argv) {
 
             // Before 30s: Spinning 3D Aztec Medallion! After 30s: transforms into Cursed Emerald Pirate Skull!
             if (t < 30.8f) {
-                float coin_r = (19.0f + bass * 3.0f) * sc * (1.0f - smoothstep(30.1f, 30.8f, t));
+                float coin_r = (19.5f + smooth_bass * 1.2f) * sc * (1.0f - smoothstep(30.1f, 30.8f, t));
                 draw_aztec_coin(cv, W * 0.50f + shx, H * 0.44f + shy, std::max(2.0f, coin_r), t, curse);
             }
             if (curse > 0.05f) {
-                float skull_sc = (1.15f + bass * 0.14f) * sc * smoothstep(29.8f, 30.8f, t);
+                float skull_sc = (1.16f + smooth_bass * 0.08f) * sc * smoothstep(29.8f, 30.8f, t);
                 draw_jolly_roger(cv, W * 0.50f + shx, H * 0.44f + shy, skull_sc, t, true, curse);
             }
 
@@ -1866,7 +1870,7 @@ int main(int argc, char** argv) {
             }
 
             // Grand Jolly Roger Crest!
-            float j_sc = (1.18f + bass * 0.08f) * sc;
+            float j_sc = (1.18f + smooth_bass * 0.05f) * sc;
             cv.glow_circle(W * 0.50f, H * 0.42f, 30.0f * sc, {0.95f, 0.62f, 0.15f}, 0.28f * vis);
             draw_jolly_roger(cv, W * 0.50f, H * 0.42f, j_sc, t, false, vis);
 
