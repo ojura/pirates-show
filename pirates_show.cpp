@@ -1207,13 +1207,14 @@ static void draw_treasure_hoard(Canvas& cv, float sc, float t, float curse, floa
         }
     };
 
-    // 1) Far background shadow treasure dunes (gives depth & scale to the cavern vault)
+    // 1) Far background shadow dunes + Midground gold mountain BEHIND the Stone Altar
     draw_mound_layer(H * 0.84f, 20.5f, 0.48f, -0.04f, 0.62f, 1.3f, water_y);
+    draw_mound_layer(H * 0.89f, 13.2f, 0.46f,  0.02f, 0.94f, 4.7f, water_y);
 
-    // 2) Carved Stone Aztec Pedestal & Overflowing Chest of Cortez in the center!
+    // 2) Carved Stone Aztec Pedestal & Overflowing Chest of Cortez prominently in center!
     {
-        float ped_y = H * 0.785f;
-        float ped_w = 19.5f * sc, ped_h = 8.8f * sc;
+        float ped_y = H * 0.790f;
+        float ped_w = 20.0f * sc, ped_h = 8.8f * sc;
         Color stone_dark = lerp_col({0.14f, 0.11f, 0.09f}, {0.04f, 0.13f, 0.14f}, curse * 0.8f);
         Color stone_hi   = lerp_col({0.34f, 0.27f, 0.20f}, {0.14f, 0.36f, 0.38f}, curse * 0.8f);
         // Stepped stone altar block
@@ -1288,10 +1289,9 @@ static void draw_treasure_hoard(Canvas& cv, float sc, float t, float curse, floa
         }
     }
 
-    // 3) Midground & Foreground Sculpted Mountains of Gold Coins (framing the altar & sweeping across frame)
-    draw_mound_layer(H * 0.89f, 13.8f, 0.44f, 0.02f, 0.96f, 4.7f, water_y);
-    draw_mound_layer(H * 0.92f,  9.2f, 0.58f, -0.26f, 1.06f, 9.1f, water_y);
-    draw_mound_layer(H * 0.92f,  9.8f, 0.54f,  0.28f, 1.08f, 13.4f, water_y);
+    // 3) Foreground flanking gold dunes framing the left & right of the altar without burying the Chest of Cortez!
+    draw_mound_layer(H * 0.925f, 8.8f, 0.34f, -0.33f, 1.06f, 9.1f, water_y);
+    draw_mound_layer(H * 0.925f, 9.2f, 0.34f,  0.34f, 1.08f, 13.4f, water_y);
 
     // 4) Iconic Pirate Artifacts nestled into the gold mounds (chalices, crown, cutlass, pearl strand, gems!)
     // Left ornate golden chalice (tilted in the coins)
@@ -2362,11 +2362,10 @@ int main(int argc, char** argv) {
             } else {
                 draw_text_centered(cv, "YOU BEST START BELIEVIN' IN GHOST STORIES...", H * 0.10f, std::max(1, int(std::round(W / 195.0f))),
                                    {0.55f, 1.0f, 0.86f}, {0.15f, 0.72f, 0.64f}, smoothstep(30.4f, 31.4f, t) * (1.0f - smoothstep(35.3f, 36.3f, t)));
-                float q2_a = smoothstep(31.8f, 32.6f, t) * (1.0f - smoothstep(35.3f, 36.3f, t));
+                float q2_a = smoothstep(31.2f, 32.0f, t) * (1.0f - smoothstep(35.3f, 36.3f, t));
                 if (q2_a > 0.02f) {
-                    cv.glow_circle(W * 0.50f, H * 0.87f, 28.0f * sc, {0.02f, 0.16f, 0.14f}, q2_a * 0.5f);
-                    draw_text_centered(cv, "YOU'RE IN ONE!", H * 0.87f, std::max(1, int(std::round(W / 135.0f))),
-                                       {0.85f, 1.0f, 0.94f}, {0.22f, 0.96f, 0.64f}, q2_a);
+                    draw_text_centered(cv, "YOU'RE IN ONE!", H * 0.935f, std::max(1, int(std::round(W / 155.0f))),
+                                       {0.88f, 1.0f, 0.95f}, {0.22f, 0.96f, 0.64f}, q2_a);
                 }
             }
         }
@@ -2595,7 +2594,7 @@ int main(int argc, char** argv) {
             }
 
             float cap_a = smoothstep(37.0f, 38.0f, t) * (1.0f - smoothstep(42.0f, 43.2f, t));
-            draw_text_centered(cv, "FIRE ALL CANNONS!", H * 0.12f, std::max(1, int(std::round(W / 120.0f))),
+            draw_text_centered(cv, "FIRE ALL CANNONS!", H * 0.085f, std::max(1, int(std::round(W / 155.0f))),
                                {1.0f, 0.88f, 0.35f}, {1.0f, 0.25f, 0.05f}, cap_a);
             float q_a = smoothstep(44.5f, 45.5f, t) * (1.0f - smoothstep(50.2f, 51.2f, t));
             draw_text_centered(cv, "TAKE WHAT YOU CAN - GIVE NOTHING BACK!", H * 0.12f, std::max(1, int(std::round(W / 190.0f))),
@@ -2838,11 +2837,13 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Legendary Anamorphic Emerald Horizon Flare & Starburst during the Green Flash!
+            // Legendary Pure Horizontal Anamorphic Emerald Horizon Flare during the Green Flash!
             if (green_flash > 0.02f) {
-                cv.glow_circle(sun_x, hor, 46.0f * sc, {0.10f, 1.0f, 0.52f}, green_flash * 0.98f);
-                cv.draw_thick_line(0, hor, float(W), hor, 3.0f * sc, {0.38f, 1.0f, 0.72f}, green_flash * 0.92f, true);
-                draw_star_glint(cv, sun_x, hor, 16.0f * sc * green_flash, {0.62f, 1.0f, 0.82f}, green_flash * 0.95f);
+                cv.glow_circle(sun_x, hor, 44.0f * sc, {0.10f, 1.0f, 0.52f}, green_flash * 0.92f);
+                cv.draw_thick_line(0, hor, float(W), hor, 2.8f * sc, {0.26f, 1.0f, 0.66f}, green_flash * 0.78f, true);
+                float streak_w = (48.0f + 36.0f * green_flash) * sc;
+                cv.draw_thick_line(sun_x - streak_w, hor, sun_x + streak_w, hor, 1.2f * sc, {0.82f, 1.0f, 0.92f}, green_flash * 0.95f, true);
+                cv.glow_circle(sun_x, hor, 12.0f * sc * green_flash, {0.75f, 1.0f, 0.88f}, green_flash * 0.75f);
             }
 
             // Calm glittering Caribbean ocean with shimmering sun/emerald reflection path!
@@ -2900,7 +2901,7 @@ int main(int argc, char** argv) {
             }
 
             float cap_a = smoothstep(68.2f, 69.4f, t) * (1.0f - smoothstep(74.8f, 76.2f, t));
-            draw_text_centered(cv, "NOW... BRING ME THAT HORIZON.", H * 0.15f, std::max(1, int(std::round(W / 155.0f))),
+            draw_text_centered(cv, "NOW... BRING ME THAT HORIZON.", H * 0.095f, std::max(1, int(std::round(W / 155.0f))),
                                lerp_col({1.0f, 0.94f, 0.58f}, {0.45f, 1.0f, 0.72f}, green_flash),
                                lerp_col({0.95f, 0.48f, 0.14f}, {0.10f, 0.75f, 0.45f}, green_flash), cap_a);
         }
