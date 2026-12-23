@@ -2357,6 +2357,24 @@ static void draw_kraken_tentacle(Canvas& cv, const KrakenTentacle& td,
     }
 }
 
+// Show timeline in seconds. gen_audio.py reads this block, so picture and score share the same beats.
+namespace tl {
+constexpr float HIT1 = 62.50f;        // detonation #1
+constexpr float HIT2 = 62.72f;        // detonation #2
+constexpr float HEARTBEAT[5] = {63.75f, 64.65f, 65.75f, 67.35f, 69.05f}; // slowing; embers pulse in the throat
+constexpr float TOPPLE = 64.60f;      // the wreck starts to tip over (lightning + thunder)
+constexpr float PLUNGE = 66.70f;      // the head slams into the sea
+constexpr float HEAD_GONE = 69.20f;   // the crown has slid under
+constexpr float ARM_FALL[8] = {65.30f, 66.00f, 63.90f, 64.40f, 67.10f, 65.70f, 64.90f, 66.50f}; // bg 0..5, fg left, fg right
+constexpr float ARM_DROP = 1.10f;     // seconds from giving way to hitting the water
+constexpr float BUBBLES[3] = {69.20f, 69.55f, 69.85f}; // last air breaking the surface
+constexpr float CLAW_SINK = 69.00f;   // the last claw starts to slip
+constexpr float CLAW_GONE = 70.10f;   // and is under
+constexpr float ACT6 = 71.00f;
+constexpr float ACT7 = 82.00f;
+constexpr float END = 91.50f;
+}
+
 struct KrakenState {
     float roar_amt       = 0.0f;
     float rise           = 1.0f;
@@ -2390,7 +2408,9 @@ struct KrakenState {
     float eye_roll       = 0.0f;  // 0..1 blind rolled-back milky-scorched eyes after boom #2
     float jaw_unhinge    = 0.0f;  // 0..1 asymmetrical twisted blown-wide jaw
     float agony_thrash   = 0.0f;  // 0..1 chaotic tentacle flailing / whipping
-    float death_collapse = 0.0f;  // 0..1 limp buckling curl downward into the abyss
+    float death_collapse = 0.0f;  // 0..1 life leaving the head (stops the tremor)
+    float bg_falls[6]    = {0,0,0,0,0,0}; // 0..1 limp fall of each arm
+    float fg_falls[3]    = {0,0,0};
     int   teeth_damage   = 0;     // 0=intact, 1=boom1 snapped fangs, 2=boom2 shattered jaw
     bool  sever_on       = false; // blast #2 blows short chunks off two inner arms
     float bg_sinks[6]    = {0,0,0,0,0,0};
@@ -2456,7 +2476,7 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
     for (int k = 0; k < 6; ++k) {
         float sev = (ks.sever_on && k == 2) ? 0.62f : (ks.sever_on && k == 3) ? 0.72f : 1.0f;
         draw_kraken_tentacle(cv, bg_tents[k], cx, cy, sc, t, roar_amt, rise, l_flash,
-                             ks.blast_shock, ks.agony_thrash, ks.death_collapse,
+                             ks.blast_shock, ks.agony_thrash, ks.bg_falls[k],
                              ks.bg_sinks[k], scorch, imp, sev, 1.0f, ks.collar_phase);
     }
 
@@ -2953,7 +2973,7 @@ static void draw_kraken_front(Canvas& cv, float cx, float cy, float sc, float t,
                               const KrakenState& ks, float snatch_amt = 0.0f) {
     // As death advances, the surviving right hero claw curls inward toward the vortex throat
     // rather than flopping out of frame behind the right border!
-    const float late_claw = smoothstep(0.25f, 0.90f, ks.death_collapse);
+    const float late_claw = smoothstep(0.25f, 0.90f, ks.fg_falls[1]);
     const KrakenTentacle fg_tents[3] = {
         {-74 + snatch_amt * 14.0f, 34, 62, -0.18f + snatch_amt * 0.34f, 0.6f, 3.0f, 6.2f,  1.0f, 1.05f},
         { 58 - snatch_amt * 8.0f - late_claw * 18.0f, 36, 70 + late_claw * 6.0f,
@@ -2963,7 +2983,7 @@ static void draw_kraken_front(Canvas& cv, float cx, float cy, float sc, float t,
     for (int k = 0; k < 3; ++k) {
         float droop_k = (k == 1) ? lerpf(1.0f, 0.14f, late_claw) : 1.0f;
         draw_kraken_tentacle(cv, fg_tents[k], cx, cy, sc, t, roar_amt, rise, l_flash,
-                             ks.blast_shock, ks.agony_thrash, ks.death_collapse,
+                             ks.blast_shock, ks.agony_thrash, ks.fg_falls[k],
                              ks.fg_sinks[k], ks.scorch, ks.impact_sil, 1.0f, droop_k, ks.collar_phase);
     }
 }
@@ -3103,11 +3123,13 @@ int main(int argc, char** argv) {
     std::vector<float> sword_times = {44.20f, 45.10f, 45.65f, 46.80f, 47.35f, 48.60f};
     std::vector<bool> sword_fired(sword_times.size(), false);
     bool kraken_fire1 = false, kraken_fire2 = false, kraken_chomp1 = false, kraken_chomp2 = false, kraken_blast1 = false, kraken_blast2 = false, kraken_splash = false; bool kraken_claw_snap = false;
+    std::array<bool, 8> kraken_arm_down{};
+    std::array<bool, 3> kraken_bubble{};
 
     std::string out_buf;
     out_buf.reserve(4 * 1024 * 1024);
 
-    constexpr float TOTAL_DUR = 86.0f;
+    constexpr float TOTAL_DUR = tl::END;
     auto t_origin = std::chrono::steady_clock::now();
     auto t_prev = t_origin;
     float fps_smooth = 60.0f;
@@ -3199,7 +3221,7 @@ int main(int argc, char** argv) {
         const float sc = std::min(W / 150.0f, H / 80.0f);
         float shx = (shake > 0.05f) ? rng.range(-shake, shake) * sc * 1.4f : 0.0f;
         float shy = (shake > 0.05f) ? rng.range(-shake, shake) * sc * 1.0f : 0.0f;
-        if (t >= 51.5f && t < 65.5f) {
+        if (t >= 51.5f && t < tl::ACT6) {
             // Kraken act: a continuous sway instead of a new random offset per frame, so the detail stays readable
             shx = (vnoise2(t * 9.0f, 3.7f) * 2.0f - 1.0f) * shake * 0.35f * sc * 1.4f;
             shy = (vnoise2(t * 8.0f, 17.3f) * 2.0f - 1.0f) * shake * 0.35f * sc;
@@ -3218,7 +3240,7 @@ int main(int argc, char** argv) {
 
         // Clear previous location's leftover particles cleanly on non-continuous location shifts
         int cur_scene_id = (t < 24.5f) ? 1 : (t < 36.5f) ? 3 : (t < 51.5f) ? 4
-                         : (t < 65.5f) ? 5 : (t < 76.5f) ? 6 : 7;
+                         : (t < tl::ACT6) ? 5 : (t < tl::ACT7) ? 6 : 7;
         if (prev_scene_id != 0 && cur_scene_id != prev_scene_id) {
             ps.ps.clear();
         }
@@ -3920,19 +3942,19 @@ int main(int argc, char** argv) {
         }
 
         // =====================================================================
-        // ACT 5 (51.5 - 65.5s): RELEASE THE KRAKEN! — MAELSTROM BOSS BATTLE
+        // ACT 5 (51.5s - tl::ACT6): RELEASE THE KRAKEN! — MAELSTROM BOSS BATTLE
         // =====================================================================
-        else if (t < 65.5f) {
+        else if (t < tl::ACT6) {
             act_title = "ACT V : RELEASE THE KRAKEN!";
-            float l_flash = std::max(lightning_at(51.5f), lightning_at(57.5f));
+            float l_flash = std::max({lightning_at(51.5f), lightning_at(57.5f), lightning_at(tl::TOPPLE)});
             float roar1 = clampf(1.0f - std::fabs(t - 55.8f) / 1.8f, 0.0f, 1.0f);
             float roar2 = clampf(1.0f - std::fabs(t - 61.0f) / 1.8f, 0.0f, 1.0f);
             float roar  = std::max(roar1, roar2);
             if (roar > 0.35f) shake = std::max(shake, roar * 2.5f);
 
             // Ink-stain spreading organically into the maelstrom abyss as the Kraken bleeds & sinks!
-            float ink_stain = smoothstep(62.65f, 64.65f, t);
-            float boil_amt  = smoothstep(62.48f, 63.10f, t) * (1.0f - smoothstep(64.90f, 65.45f, t));
+            float ink_stain = smoothstep(62.65f, tl::PLUNGE + 0.8f, t);
+            float boil_amt  = smoothstep(62.48f, 63.10f, t) * (1.0f - smoothstep(tl::ACT6 - 0.60f, tl::ACT6 - 0.05f, t));
             // Integrate angular phase smoothly (fixes violent backwards whip from t * (6.4 + boil * 2.4)!)
             if (t < 51.6f) mael_phase = t * 6.4f;
             else mael_phase += (6.4f + boil_amt * 2.2f) * dt;
@@ -4003,12 +4025,12 @@ int main(int argc, char** argv) {
 
             float emerge = smoothstep(51.6f, 53.8f, t);
 
-            // Visceral bomb-eating beat timeline locked to gen_audio.py (62.50s & 62.72s cannon SFX, 63.30s splash):
+            // Visceral bomb-eating beat timeline locked to gen_audio.py (tl::HIT1 & tl::HIT2 cannon SFX, tl::PLUNGE splash):
             const float fire_t1  = 61.26f, catch_t1 = 61.88f;
             const float fire_t2  = 61.72f, catch_t2 = 62.22f;
-            const float hit_t1   = 62.50f, hit_t2   = 62.72f;
+            const float hit_t1   = tl::HIT1, hit_t2   = tl::HIT2;
 
-            float gape_pre  = smoothstep(61.05f, 61.55f, t) * (1.0f - smoothstep(63.45f, 64.45f, t));
+            float gape_pre  = smoothstep(61.05f, 61.55f, t) * (1.0f - smoothstep(tl::PLUNGE, tl::HEAD_GONE, t));
             float chomp1    = smoothstep(catch_t1 - 0.05f, catch_t1 + 0.03f, t)
                             * (1.0f - smoothstep(catch_t1 + 0.11f, catch_t1 + 0.22f, t));
             float chomp2    = smoothstep(catch_t2 - 0.05f, catch_t2 + 0.03f, t)
@@ -4034,6 +4056,12 @@ int main(int argc, char** argv) {
             // --- VISCERAL DETONATION KINEMATICS ---
             float inner_blast = 0.0f, gill_vent = 0.0f, impact_sil = 0.0f, blast_shock = 0.0f;
             float inflate = 0.0f, recoil_x = 0.0f, recoil_y = 0.0f, head_tilt = 0.0f;
+            // Collapse: the wreck slumps, hangs, tips over like a felled tree (accelerating until it slams into
+            // the sea at tl::PLUNGE), then rolls on as it slides under.
+            const float slump      = smoothstep(hit_t2 + 0.15f, tl::TOPPLE, t);
+            const float topple_u   = clampf((t - tl::TOPPLE) / (tl::PLUNGE - tl::TOPPLE), 0.0f, 1.0f);
+            const float topple     = topple_u * topple_u * topple_u;
+            const float roll_under = smoothstep(tl::PLUNGE, tl::HEAD_GONE, t);
             if (t >= hit_t1) {
                 float d1 = t - hit_t1;
                 float d2 = (t >= hit_t2) ? (t - hit_t2) : -1.0f;
@@ -4056,15 +4084,24 @@ int main(int argc, char** argv) {
 
                 // Pressurized balloon bloat -> rapid punctured deflation/collapse!
                 float inf1 = std::exp(-d1 * 5.2f) * 0.28f;
-                float inf2 = (d2 >= 0.0f) ? (std::exp(-d2 * 4.2f) * 0.44f - smoothstep(0.26f, 0.72f, d2) * 0.20f) : 0.0f;
+                float inf2 = (d2 >= 0.0f) ? (std::exp(-d2 * 4.2f) * 0.44f - smoothstep(0.30f, 2.60f, d2) * 0.20f) : 0.0f;
                 inflate = clampf(inf1 + inf2, -0.22f, 0.44f);
 
                 // Head WHIPLASH: snaps violently UP-RIGHT away from the bombs, double-whiplash on boom #2!
                 float whip1 = std::exp(-d1 * 4.0f) * (1.0f - std::exp(-d1 * 45.0f));
                 float whip2 = (d2 >= 0.0f) ? std::exp(-d2 * 3.0f) * (1.0f - std::exp(-d2 * 48.0f)) : 0.0f;
-                recoil_x  = whip1 * 6.8f + whip2 * 11.0f + smoothstep(hit_t2 + 0.15f, 64.2f, t) * 5.0f;
+                recoil_x  = whip1 * 6.8f + whip2 * 11.0f + slump * 3.0f + topple * 10.0f + roll_under * 3.0f;
                 recoil_y  = -whip1 * 2.0f - whip2 * 2.8f; // crisp upward jolt leaving clean sky under HELLO BEASTIE!
-                head_tilt = whip1 * 0.24f + whip2 * 0.36f + smoothstep(hit_t2 + 0.12f, 64.2f, t) * 0.38f;
+                head_tilt = whip1 * 0.24f + whip2 * 0.36f + slump * 0.18f + topple * 0.46f + roll_under * 0.16f;
+
+                // Failing heartbeats: each one pushes a weaker ember glow up the throat and swells the hide
+                for (int hb = 0; hb < 5; ++hb) {
+                    float dh = t - tl::HEARTBEAT[hb];
+                    if (dh < 0.0f) break;
+                    float beat = (std::exp(-dh * 4.2f) * (1.0f - std::exp(-dh * 40.0f)) * 1.35f) * (1.0f - 0.17f * hb);
+                    inner_blast = std::max(inner_blast, beat * 0.62f);
+                    inflate += beat * 0.05f;
+                }
             }
 
             float agony          = smoothstep(hit_t1 - 0.01f, hit_t1 + 0.06f, t);
@@ -4072,29 +4109,27 @@ int main(int argc, char** argv) {
                                         + smoothstep(hit_t2, hit_t2 + 0.14f, t) * 0.65f, 0.0f, 1.0f);
             float scorch         = clampf(smoothstep(hit_t1, hit_t1 + 0.18f, t) * 0.50f
                                         + smoothstep(hit_t2, hit_t2 + 0.22f, t) * 0.55f, 0.0f, 1.0f);
-            float eye_roll       = smoothstep(hit_t2 + 0.16f, hit_t2 + 0.52f, t);
+            float eye_roll       = smoothstep(hit_t2 + 0.50f, tl::TOPPLE + 0.40f, t); // the light goes out of the eyes
             float jaw_unhinge    = smoothstep(hit_t1, hit_t1 + 0.10f, t);
-            float agony_thrash   = smoothstep(hit_t1, hit_t1 + 0.08f, t) * (1.0f - smoothstep(64.55f, 65.25f, t));
-            float death_collapse = smoothstep(hit_t2 + 0.25f, 64.15f, t);
+            float agony_thrash   = smoothstep(hit_t1, hit_t1 + 0.08f, t) * (1.0f - 0.55f * smoothstep(hit_t2 + 0.10f, 63.40f, t)) * (1.0f - smoothstep(63.20f, tl::TOPPLE, t));
+            float death_collapse = smoothstep(hit_t2 + 0.60f, tl::PLUNGE, t);
             int   teeth_damage   = (t >= hit_t2) ? 2 : (t >= hit_t1 ? 1 : 0);
 
-            // Dramatic defeat pacing: HOLD mangled blind-eyed wreck above water until 63.30s splash,
-            // then heavy opaque plunge through the smooth foaming meniscus (63.30..64.65s),
-            // leaving the LAST clutching right claw clinging above the ink vortex until 65.2s!
-            float head_sink = smoothstep(63.30f, 64.70f, t) * 1.18f;
-            float bg_sinks[6] = {
-                smoothstep(63.80f, 64.95f, t) * 1.28f,
-                smoothstep(63.62f, 64.75f, t) * 1.28f,
-                smoothstep(63.40f, 64.45f, t) * 1.28f,
-                smoothstep(63.46f, 64.50f, t) * 1.28f,
-                smoothstep(64.12f, 65.18f, t) * 1.28f, // tall back right arm clings late!
-                smoothstep(63.76f, 64.86f, t) * 1.28f,
-            };
-            float fg_sinks[3] = {
-                smoothstep(63.75f, 64.85f, t) * 1.28f,
-                smoothstep(64.60f, 65.92f, t) * 1.25f, // FINAL DESPERATE CLAW: arched at 64.65s, slips under with its splash at 65.05s
-                smoothstep(63.92f, 64.98f, t) * 1.28f,
-            };
+            // The head sags while it hangs, drops with the topple, pauses in its own splash, then slides under.
+            // (The crown disappears below the waterline at a sink of 0.71, reached at tl::HEAD_GONE.)
+            const float under_u = std::max(0.0f, (t - tl::PLUNGE - 0.20f) / (tl::HEAD_GONE - tl::PLUNGE - 0.20f));
+            float head_sink = std::min(1.30f, 0.10f * slump + 0.17f * topple + 0.44f * std::pow(under_u, 1.3f));
+            // Arms give way one at a time: each falls with gravity, hits the water after tl::ARM_DROP, floats, sinks.
+            auto arm_fall = [&](int a) { float u = clampf((t - tl::ARM_FALL[a]) / tl::ARM_DROP, 0.0f, 1.0f); return u * u; };
+            auto arm_sink = [&](int a) { float d = t - tl::ARM_FALL[a] - tl::ARM_DROP; return smoothstep(0.15f, 2.20f, d) * 1.28f; };
+            float bg_falls[6], bg_sinks[6];
+            for (int a = 0; a < 6; ++a) { bg_falls[a] = arm_fall(a); bg_sinks[a] = arm_sink(a); }
+            // The last claw curls toward the throat of the vortex, reaches up alone, and slips under at tl::CLAW_GONE
+            // (it is hidden by the foreground swell at a sink of 0.35, which the ramp reaches 0.364 of the way in).
+            float fg_falls[3] = {arm_fall(6), smoothstep(tl::TOPPLE, tl::PLUNGE + 0.6f, t), arm_fall(7)};
+            float fg_sinks[3] = {arm_sink(6),
+                                 smoothstep(tl::CLAW_SINK, tl::CLAW_SINK + (tl::CLAW_GONE - tl::CLAW_SINK) / 0.364f, t) * 1.25f,
+                                 arm_sink(7)};
 
             float maw_open     = std::max({roar, jaw_open_boost, jaw_unhinge * 0.90f});
             float blast_flinch = smoothstep(62.48f, 62.74f, t) * (1.0f - smoothstep(63.00f, 64.15f, t));
@@ -4169,7 +4204,7 @@ int main(int argc, char** argv) {
                          is_spark ? Color{1.0f, 0.78f, 0.22f} : Color{0.42f, 0.34f, 0.32f},
                          is_spark, is_spark ? 45.0f : -18.0f, 1.4f, is_spark ? 0.025f : 0.0f, -1.0f, 2);
             }
-            if (rupture > 0.20f && head_sink < 0.45f && rng.frand() < 0.72f) {
+            if (rupture > 0.20f && head_sink < 0.45f && rng.frand() < 0.72f - 0.40f * death_collapse) {
                 float sx = k_hcx + rng.range(-12.0f, 12.0f) * sc;
                 float sy = k_head_y - rng.range(4.0f, 16.0f) * sc;
                 bool ember = (rng.frand() < 0.28f && inner_blast > 0.1f);
@@ -4302,20 +4337,47 @@ int main(int argc, char** argv) {
                              false, -14.0f, 2.2f, 0.0f, -1.0f, 2);
                 }
             }
-            // MASSIVE ABYSSAL PLUNGE SPLASH locked to sfx_splash(0.90) at 63.30s!
-            if (t >= 63.30f && !kraken_splash) {
-                kraken_splash = true; shake = std::max(shake, 6.2f);
-                ps.hydro_splash(k_hcx, k_cy + 22.0f * k_sc, 230, 118.0f * sc, sc, {0.72f, 0.94f, 0.99f}, -20.0f, 2);
+            // The head slams into the sea: wall of water, black ink, and a swell that throws the Pearl
+            if (t >= tl::PLUNGE && !kraken_splash) {
+                kraken_splash = true; shake = std::max(shake, 8.0f);
+                act5_pearl.kick(-10.0f, -2.6f * sc, -0.30f);
+                const float sy = k_cy + 19.0f * k_sc;
+                ps.hydro_splash(k_hcx, sy, 260, 124.0f * sc, sc, {0.72f, 0.94f, 0.99f}, -20.0f, 2);
+                ps.hydro_splash(k_hcx - 22.0f * k_sc, sy, 90, 70.0f * sc, sc, {0.72f, 0.94f, 0.99f}, -26.0f, 2);
+                ps.hydro_splash(k_hcx + 24.0f * k_sc, sy, 110, 82.0f * sc, sc, {0.72f, 0.94f, 0.99f}, 18.0f, 2);
                 for (int k = 0; k < 65; ++k) {
-                    ps.spawn(k_hcx + rng.range(-22.0f, 22.0f) * sc, k_cy + 22.0f * k_sc,
+                    ps.spawn(k_hcx + rng.range(-22.0f, 22.0f) * sc, sy,
                              rng.range(-52.0f, 52.0f) * sc, -rng.range(42.0f, 118.0f) * sc,
                              rng.range(0.48f, 1.08f), rng.range(0.75f, 1.45f),
                              lerp_col({0.06f, 0.02f, 0.06f}, {0.18f, 0.06f, 0.14f}, rng.frand()),
                              false, 136.0f * (sc * 0.52f), 0.7f, 0.044f, -1.0f, 2);
                 }
             }
-            // Final tiny foam pop when the last desperate claw vanishes under at 65.10s
-            if (t >= 65.05f && !kraken_claw_snap) {
+            // Each arm slaps the water where its middle comes down
+            const float arm_x[8] = {-64.0f, -42.0f, -19.0f, 19.0f, 43.0f, 65.0f, -60.0f, 86.0f};
+            for (int a = 0; a < 8; ++a) {
+                if (kraken_arm_down[a] || t < tl::ARM_FALL[a] + tl::ARM_DROP) continue;
+                kraken_arm_down[a] = true; shake = std::max(shake, 2.2f);
+                const bool  fg   = a >= 6;
+                const float side = (arm_x[a] < 0.0f) ? -1.0f : 1.0f;
+                const float ax   = clampf(vcx + (arm_x[a] + side * 16.0f) * k_sc, 10.0f * sc, W - 10.0f * sc);
+                ps.hydro_splash(ax, fg ? H * 0.92f + shy : k_cy + 19.6f * k_sc, fg ? 110 : 80, (fg ? 66.0f : 54.0f) * sc, sc,
+                                {0.78f, 0.94f, 1.0f}, side * 14.0f, fg ? 2 : 1);
+            }
+            // Its last air breaks the surface over the sinking head
+            for (int a = 0; a < 3; ++a) {
+                if (kraken_bubble[a] || t < tl::BUBBLES[a]) continue;
+                kraken_bubble[a] = true;
+                ps.hydro_splash(k_hcx + (a - 1) * 9.0f * k_sc, k_cy + 18.0f * k_sc, 46 - 10 * a, (34.0f - 7.0f * a) * sc, sc,
+                                {0.70f, 0.86f, 0.92f}, 0.0f, 1);
+            }
+            if (t > tl::PLUNGE + 0.5f && t < tl::BUBBLES[2] + 0.4f && rng.frand() < 0.55f) {
+                ps.spawn(k_hcx + rng.range(-15.0f, 15.0f) * k_sc, k_cy + rng.range(17.0f, 20.5f) * k_sc,
+                         rng.range(-5.0f, 5.0f) * sc, -rng.range(4.0f, 13.0f) * sc, rng.range(0.25f, 0.60f),
+                         rng.range(0.7f, 1.25f), {0.86f, 0.95f, 1.0f}, false, 26.0f * (sc * 0.52f), 1.2f, 0.02f, -1.0f, 1);
+            }
+            // The last claw closes on nothing and is gone
+            if (t >= tl::CLAW_GONE - 0.05f && !kraken_claw_snap) {
                 kraken_claw_snap = true;
                 ps.hydro_splash(vcx + 34.0f * k_sc, H * 0.92f + shy, 58, 52.0f * sc, sc, {0.82f, 0.95f, 1.0f}, -8.0f, 2);
             }
@@ -4357,8 +4419,8 @@ int main(int argc, char** argv) {
             ks.head_y         = k_head_y;
             ks.head_y_min     = head_y_min;
             ks.collar_phase   = kraken_collar_phase;
-            for (int i = 0; i < 6; ++i) ks.bg_sinks[i] = bg_sinks[i];
-            for (int i = 0; i < 3; ++i) ks.fg_sinks[i] = fg_sinks[i];
+            for (int i = 0; i < 6; ++i) { ks.bg_sinks[i] = bg_sinks[i]; ks.bg_falls[i] = bg_falls[i]; }
+            for (int i = 0; i < 3; ++i) { ks.fg_sinks[i] = fg_sinks[i]; ks.fg_falls[i] = fg_falls[i]; }
 
             // LAYER 1: Kraken rendered 100% SOLID OPAQUE into scratch copy, then PHYSICALLY CLIPPED
             //          under the concave boiling vortex waterline (ZERO ghost alpha transparency!).
@@ -4567,15 +4629,15 @@ int main(int argc, char** argv) {
         }
 
         // =====================================================================
-        // ACT 6 (65.5 - 76.5s): THE GREEN FLASH — CARIBBEAN SUNSET HORIZON
+        // ACT 6 (tl::ACT6 - tl::ACT7): THE GREEN FLASH — CARIBBEAN SUNSET HORIZON
         // =====================================================================
-        else if (t < 76.5f) {
+        else if (t < tl::ACT7) {
             act_title = "ACT VI : THE GREEN FLASH";
-            float u = (t - 65.5f) / 11.0f;
+            float u = (t - tl::ACT6) / (tl::ACT7 - tl::ACT6);
             float hor = H * 0.58f;
 
-            // Legendary emerald GREEN FLASH peaking at 69.3s as the last rim of the sun slips under!
-            float green_flash = std::exp(-std::pow((t - 69.3f) / 1.10f, 2.0f));
+            // Legendary emerald GREEN FLASH peaking 3.8s in as the last rim of the sun slips under!
+            float green_flash = std::exp(-std::pow((t - tl::ACT6 - 3.8f) / 1.10f, 2.0f));
             float sun_x = W * 0.54f;
             float sun_y = lerpf(hor - 13.5f * sc, hor + 5.5f * sc, smoothstep(0.0f, 0.64f, u));
             float sun_r = 13.8f * sc;
@@ -4741,7 +4803,7 @@ int main(int argc, char** argv) {
 
             // Gliding tropical seabirds silhouetted across the sunset
             for (int b = 0; b < 5; ++b) {
-                float bx = std::fmod(W * (0.15f + b * 0.16f) + (t - 65.5f) * (6.5f + b * 1.1f), float(W));
+                float bx = std::fmod(W * (0.15f + b * 0.16f) + (t - tl::ACT6) * (6.5f + b * 1.1f), float(W));
                 float by = H * (0.20f + 0.06f * std::sin(b * 2.3f)) + std::sin(t * 2.0f + b) * 2.0f;
                 float flap = std::sin(t * 7.5f + b * 1.4f) * 2.2f * sc;
                 cv.draw_thick_line(bx - 3.2f*sc, by + flap, bx, by, 0.9f, {0.08f, 0.04f, 0.08f}, 0.9f);
@@ -4788,19 +4850,19 @@ int main(int argc, char** argv) {
                 draw_ocean_wave_layer(cv, &ps, rng, sc, t * 16.0f, t, H * 0.935f, 2.0f * sc, 1.1f, 0.30f, 0.0f, wst);
             }
 
-            float cap_a = smoothstep(68.2f, 69.4f, t) * (1.0f - smoothstep(74.8f, 76.2f, t));
+            float cap_a = smoothstep(tl::ACT6 + 2.7f, tl::ACT6 + 3.9f, t) * (1.0f - smoothstep(tl::ACT7 - 1.7f, tl::ACT7 - 0.3f, t));
             draw_text_centered(cv, "NOW... BRING ME THAT HORIZON.", H * 0.095f, std::max(1, int(std::round(W / 155.0f))),
                                lerp_col({1.0f, 0.94f, 0.58f}, {0.45f, 1.0f, 0.72f}, green_flash),
                                lerp_col({0.95f, 0.48f, 0.14f}, {0.10f, 0.75f, 0.45f}, green_flash), cap_a);
         }
 
         // =====================================================================
-        // ACT 7 (76.5 - 86.0s+): GRAND FINALE — JOLLY ROGER & CREDITS
+        // ACT 7 (tl::ACT7 - tl::END): GRAND FINALE — JOLLY ROGER & CREDITS
         // =====================================================================
         else {
             act_title = "FINALE : SAVVY?";
-            float fade_in  = smoothstep(76.5f, 78.2f, t);
-            float fade_out = 1.0f - smoothstep(84.2f, 86.0f, t);
+            float fade_in  = smoothstep(tl::ACT7, tl::ACT7 + 1.7f, t);
+            float fade_out = 1.0f - smoothstep(tl::END - 1.8f, tl::END, t);
             float vis = fade_in * fade_out;
 
             // Deep Caribbean starfield & subtle twilight Milky Way glow
@@ -4849,9 +4911,9 @@ int main(int argc, char** argv) {
             draw_text_centered(cv, "PIRATES OF THE CARIBBEAN", H * 0.11f, t_sc,
                                {1.0f, 0.95f, 0.58f}, {0.88f, 0.48f, 0.08f}, vis);
             draw_text_centered(cv, "SAVVY?", H * 0.78f, t_sc,
-                               {1.0f, 0.90f, 0.42f}, {0.85f, 0.35f, 0.08f}, smoothstep(78.0f, 79.4f, t) * fade_out);
+                               {1.0f, 0.90f, 0.42f}, {0.85f, 0.35f, 0.08f}, smoothstep(tl::ACT7 + 1.5f, tl::ACT7 + 2.9f, t) * fade_out);
             draw_text_centered(cv, "C++20 TRUECOLOR ENGINE + PYTHON DSP ORCHESTRA", H * 0.91f, 1,
-                               {0.72f, 0.84f, 0.96f}, {0.42f, 0.58f, 0.78f}, smoothstep(79.0f, 80.5f, t) * fade_out);
+                               {0.72f, 0.84f, 0.96f}, {0.42f, 0.58f, 0.78f}, smoothstep(tl::ACT7 + 2.5f, tl::ACT7 + 4.0f, t) * fade_out);
         }
 
         // Render any remaining foreground particle planes on top of scene
@@ -4907,12 +4969,12 @@ int main(int argc, char** argv) {
                 float lf = (1.0f - std::fabs(t - 51.5f) / 0.25f);
                 flash_white = std::max(flash_white, lf * lf * 0.55f);
             }
-            // 65.5s (Act V Kraken Climax -> Act VI Green Flash Sunset): Storm mist clears into warm Caribbean gold
-            apply_mist_transition(65.5f, 0.95f, {0.05f, 0.05f, 0.09f},
+            // tl::ACT6 (Act V Kraken Climax -> Act VI Green Flash Sunset): Storm mist clears into warm Caribbean gold
+            apply_mist_transition(tl::ACT6, 0.95f, {0.05f, 0.05f, 0.09f},
                                   {0.12f, 0.16f, 0.20f}, {0.34f, 0.16f, 0.10f}, 0.98f);
-            // 76.5s (Act VI Sunset Horizon -> Act VII Grand Finale): Gentle deep-twilight dip into starry crest
-            if (t > 75.3f && t < 76.5f) {
-                float dusk = smoothstep(75.3f, 76.5f, t);
+            // tl::ACT7 (Act VI Sunset Horizon -> Act VII Grand Finale): Gentle deep-twilight dip into starry crest
+            if (t > tl::ACT7 - 1.2f && t < tl::ACT7) {
+                float dusk = smoothstep(tl::ACT7 - 1.2f, tl::ACT7, t);
                 for (size_t i = 0; i < cv.r.size(); ++i) {
                     cv.r[i] = lerpf(cv.r[i], 0.008f, dusk * 0.94f);
                     cv.g[i] = lerpf(cv.g[i], 0.012f, dusk * 0.94f);

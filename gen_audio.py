@@ -2,17 +2,29 @@
 """
 Procedural Orchestral & SFX Soundtrack Generator
 Theme: Pirates of the Caribbean (12/8 D-Minor Swashbuckler Score)
-Duration: 86.0 seconds, Stereo 44100 Hz 16-bit WAV
+Duration: tl::END from pirates_show.cpp, Stereo 44100 Hz 16-bit WAV
 100% synthesized from math + NumPy/SciPy DSP.
 """
 import numpy as np
 from scipy import signal
+import re
 import wave
 import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+class tl:
+    """The show timeline, read from `namespace tl` in pirates_show.cpp."""
+
+_src = re.search(r"namespace tl \{(.*?)\n\}", (HERE / "pirates_show.cpp").read_text(), re.S).group(1)
+for _name, _arr, _val in re.findall(r"constexpr float (\w+)(\[\d+\])? = ([^;]+);", _src):
+    _nums = [float(x) for x in re.findall(r"[\d.]+(?=f)", _val)]
+    setattr(tl, _name, _nums if _arr else _nums[0])
 
 t_start = time.time()
 SR = 44100
-DUR = 86.0
+DUR = tl.END
 N = int(SR * DUR)
 
 bus_orch = np.zeros((N, 2), dtype=np.float64)
@@ -307,6 +319,42 @@ def sfx_magic_shimmer(dur=2.5, vel=0.55):
         sig += np.sin(2*np.pi*f*t + 2.0*np.sin(2*np.pi*3.5*t)) * np.exp(-((t - dur*0.45)/(dur*0.35))**2)
     return sig * vel * 0.14
 
+def sfx_heartbeat(vel=1.0):
+    """Lub-dub felt through the water."""
+    n = int(0.9 * SR)
+    t = np.arange(n) / SR
+    def thump(t0, f0, g):
+        u = np.maximum(0.0, t - t0)
+        ph = 2 * np.pi * np.cumsum(f0 * (1.0 + 0.8 * np.exp(-u * 30.0))) / SR
+        return np.sin(ph) * np.exp(-u * 11.0) * np.minimum(1.0, u / 0.006) * g
+    sig = thump(0.0, 46.0, 1.0) + thump(0.24, 39.0, 0.72)
+    return np.tanh(sig * 1.6) * vel * 0.80
+
+def sfx_kraken_death_groan(dur=4.0, vel=1.0):
+    """The roar with the strength gone: pitch sagging, flutter slowing to separate rattles."""
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    u = t / dur
+    f = 64.0 - 38.0 * u ** 0.8 + 3.5 * np.sin(2 * np.pi * 3.1 * t)
+    ph = 2 * np.pi * np.cumsum(f) / SR
+    growl = np.tanh(2.0 * (np.sin(ph) + 0.6 * np.sin(2 * ph) + 0.4 * np.sin(3 * ph)))
+    rattle_ph = 2 * np.pi * np.cumsum(15.0 - 11.0 * u) / SR
+    breath = bandpass(rng.standard_normal(n), 160, 1100, 2) * (0.35 + 0.65 * np.sin(rattle_ph) ** 2)
+    env = np.minimum(1.0, t / 0.35) * (1.0 - u) ** 0.8
+    return np.tanh(lowpass(growl * 0.75 + breath * 0.8, 820, 2) * env * 1.6) * vel * 0.80
+
+def sfx_bubbles(dur=1.0, vel=0.6):
+    """Big air pockets breaking the surface."""
+    n = int(dur * SR)
+    out = np.zeros(n)
+    for _ in range(int(16 * dur)):
+        i0 = int(rng.uniform(0, 0.8) * n)
+        m = min(int(rng.uniform(0.05, 0.13) * SR), n - i0)
+        u = np.arange(m) / SR
+        f = rng.uniform(110, 330) * (1.0 + 5.0 * u)
+        out[i0:i0+m] += np.sin(2 * np.pi * np.cumsum(f) / SR) * np.sin(np.pi * np.arange(m) / m) * rng.uniform(0.4, 1.0)
+    return np.tanh(out * 0.8) * vel * 0.55
+
 print("Generating ocean & atmosphere...")
 t_all = np.arange(N) / SR
 noise_l = rng.standard_normal(N)
@@ -318,7 +366,7 @@ wind_r = bandpass(noise_r, 250, 950, 2)
 
 storm_env = np.ones(N) * 0.35
 storm_env += 0.65 * (1.0 / (1.0 + np.exp(-(t_all - 11.0) * 0.8)))
-storm_env -= 0.72 * (1.0 / (1.0 + np.exp(-(t_all - 64.5) * 0.7)))
+storm_env -= 0.72 * (1.0 / (1.0 + np.exp(-(t_all - (tl.ACT6 - 1.0)) * 0.7)))
 storm_env *= np.clip(t_all / 2.0, 0, 1) * np.clip((DUR - t_all) / 3.0, 0, 1)
 
 wave_swell_l = 0.55 + 0.45 * np.sin(2*np.pi*0.14*t_all)
@@ -469,19 +517,19 @@ for ct, cpan, cvel in cannon_times:
 for st, span in [(44.2, -0.2), (45.1, 0.25), (45.65, -0.15), (46.8, 0.3), (47.35, -0.25), (48.6, 0.1)]:
     add_stereo(bus_sfx, st, sfx_sword_clash(vel=0.70), pan=span)
 
-# ACT 5 (51.5s - 65.5s): RELEASE THE KRAKEN!
+# ACT 5 (51.5s - tl.ACT6): RELEASE THE KRAKEN!
 add_stereo(bus_perc, 51.5, synth_timpani(38, vel=1.0), pan=0.0)
 add_stereo(bus_sfx,  51.5, sfx_thunder(4.0, vel=0.95), pan=0.0)
-add_stereo(bus_orch, 51.5, synth_organ_choir(38, 13.5, vel=0.85), pan=0.0)
+add_stereo(bus_orch, 51.5, synth_organ_choir(38, tl.HIT2 - 51.5, vel=0.85), pan=0.0)
 add_stereo(bus_orch, 51.8, synth_organ_choir(39, 6.0, vel=0.50), pan=-0.3)
 
 t_k = 52.0
 k_bar = 0
-while t_k < 63.5:
+while t_k < tl.HIT2:
     root = [38, 39, 38, 37, 38, 41, 43, 45][k_bar % 8]
     for sub in range(6):
         st = t_k + sub * E
-        if st < 63.8:
+        if st < tl.HIT2:
             add_stereo(bus_orch, st, synth_strings(root, E*0.8, vel=0.95, spiccato=True), pan=-0.2)
             add_stereo(bus_orch, st, synth_strings(root+12, E*0.8, vel=0.65, spiccato=True), pan=0.25)
             if sub in (0, 3):
@@ -489,8 +537,9 @@ while t_k < 63.5:
                 add_stereo(bus_perc, st, synth_war_drum(vel=0.95), pan=0.15)
             else:
                 add_stereo(bus_perc, st, synth_snare(vel=0.55), pan=0.2)
-    add_stereo(bus_orch, t_k, synth_brass(root + 24, E * 3.5, vel=0.95), pan=0.2)
-    add_stereo(bus_orch, t_k, synth_brass(root + 19, E * 3.5, vel=0.85), pan=-0.2)
+    hold = min(E * 3.5, tl.HIT2 - t_k)
+    add_stereo(bus_orch, t_k, synth_brass(root + 24, hold, vel=0.95), pan=0.2)
+    add_stereo(bus_orch, t_k, synth_brass(root + 19, hold, vel=0.85), pan=-0.2)
     t_k += B
     k_bar += 1
 
@@ -503,38 +552,79 @@ add_stereo(bus_sfx, 61.88, sfx_kraken_chomp(vel=0.72, seed=101), pan=-0.12)
 add_stereo(bus_sfx, 62.22, sfx_kraken_chomp(vel=0.82, seed=102), pan=0.06)
 add_stereo(bus_sfx, 62.26, sfx_kraken_gulp(vel=0.78, seed=202),  pan=0.00)
 
-add_stereo(bus_sfx, 62.5, sfx_cannon(vel=1.10), pan=-0.25)
-add_stereo(bus_sfx, 62.7, sfx_cannon(vel=1.05), pan=0.25)
+add_stereo(bus_sfx, tl.HIT1, sfx_cannon(vel=1.10), pan=-0.25)
+add_stereo(bus_sfx, tl.HIT2 - 0.02, sfx_cannon(vel=1.05), pan=0.25)
 add_stereo(bus_perc, 62.6, synth_cymbal(3.5, vel=0.90), pan=0.0)
-add_stereo(bus_sfx, 63.3, sfx_splash(vel=0.90), pan=0.0)
 
-# ACT 6 & 7 (65.5s - 85.0s)
+# THE COLLAPSE: near silence, a failing heart, then a dirge Dm - Bb - Gm - C that resolves to F with the sunrise colors
+for k, hb in enumerate(tl.HEARTBEAT):
+    add_stereo(bus_sfx, hb, sfx_heartbeat(vel=1.0 - 0.15 * k), pan=0.0)
+add_stereo(bus_sfx, tl.HEARTBEAT[0] - 0.35, sfx_kraken_death_groan(4.0, vel=0.60), pan=0.08)
+add_stereo(bus_sfx, tl.TOPPLE + 0.08, sfx_thunder(4.0, vel=0.70), pan=-0.30)
+
+def swell(sig, a=0.40, b=1.25):
+    return sig * np.linspace(a, b, len(sig))
+
+d1, d2, d3, d4 = tl.HEARTBEAT[0], tl.PLUNGE, tl.PLUNGE + 1.7, tl.PLUNGE + 3.0
+for t0, t1, bass_n, triad, v in [(d1, d2, 26, [50, 53, 57], 0.55), (d2, d3, 34, [46, 50, 53], 0.95),
+                                 (d3, d4, 31, [43, 46, 50], 0.70), (d4, tl.ACT6, 36, [48, 52, 55], 0.80)]:
+    dur = t1 - t0
+    shape = swell if (t0 == d1 or t0 == d4) else (lambda x: x)
+    add_stereo(bus_orch, t0, shape(synth_organ_choir(bass_n + 12, dur, vel=v)), pan=0.0)
+    add_stereo(bus_orch, t0, shape(synth_strings(bass_n, dur, vel=v)), pan=-0.1)
+    for k, tn in enumerate(triad):
+        add_stereo(bus_orch, t0, shape(synth_strings(tn, dur, vel=v * 0.62)), pan=-0.4 + 0.4 * k)
+        add_stereo(bus_orch, t0, shape(synth_organ_choir(tn + 12, dur, vel=v * 0.42)), pan=0.4 - 0.4 * k)
+# Low brass walks down with the toppling head, faster and faster, into the slam
+for frac, end, midi in [(0.0, 0.40, 50), (0.40, 0.68, 48), (0.68, 0.87, 46), (0.87, 1.0, 45)]:
+    span = tl.PLUNGE - tl.TOPPLE
+    add_stereo(bus_orch, tl.TOPPLE + frac * span, synth_brass(midi, (end - frac) * span, vel=0.62 + 0.38 * end), pan=-0.12)
+    add_stereo(bus_orch, tl.TOPPLE + frac * span, synth_brass(midi - 12, (end - frac) * span, vel=0.55 + 0.35 * end), pan=0.12)
+for k in range(9):
+    add_stereo(bus_perc, tl.PLUNGE - 0.95 + k * 0.105, synth_timpani(33, vel=0.20 + 0.075 * k), pan=-0.1)
+add_stereo(bus_perc, tl.PLUNGE, synth_timpani(34, vel=1.0), pan=-0.1)
+add_stereo(bus_perc, tl.PLUNGE, synth_war_drum(vel=1.0), pan=0.1)
+add_stereo(bus_perc, tl.PLUNGE, synth_cymbal(3.6, vel=0.80), pan=0.15)
+add_stereo(bus_orch, tl.PLUNGE, synth_brass(46, 1.5, vel=0.95), pan=-0.15)
+add_stereo(bus_orch, tl.PLUNGE, synth_brass(34, 1.5, vel=0.95), pan=0.15)
+add_stereo(bus_sfx, tl.PLUNGE, sfx_splash(vel=1.35), pan=0.0)
+add_stereo(bus_sfx, tl.PLUNGE + 0.22, sfx_splash(vel=0.80), pan=0.25)
+
+# Arms hit the water one after another (same order as tl::ARM_FALL: bg 0..5, fg left, fg right)
+for fall, pan, v in zip(tl.ARM_FALL, [-0.55, -0.35, -0.15, 0.15, 0.35, 0.55, -0.60, 0.65], [0.50, 0.60, 0.50, 0.50, 0.65, 0.50, 0.80, 0.80]):
+    add_stereo(bus_sfx, fall + tl.ARM_DROP, sfx_splash(vel=v), pan=pan)
+    add_stereo(bus_perc, fall + tl.ARM_DROP, synth_war_drum(vel=v * 0.55), pan=pan)
+for k, bt in enumerate(tl.BUBBLES):
+    add_stereo(bus_sfx, bt, sfx_bubbles(0.9, vel=0.75 - 0.15 * k), pan=0.1)
+add_stereo(bus_sfx, tl.CLAW_GONE - 0.05, sfx_splash(vel=0.50), pan=0.25)
+
+# ACT 6 & 7 (times in seconds after tl.ACT6)
 sunset_chords = [
-    (65.5, 41, [53, 57, 60, 65], 3.2),
-    (68.7, 36, [48, 52, 55, 60], 3.2),
-    (71.9, 34, [46, 50, 53, 58], 3.2),
-    (75.1, 38, [50, 54, 57, 62], 4.8),
-    (79.9, 38, [50, 57, 62],     4.8),
+    (0.0, 41, [53, 57, 60, 65], 3.2),
+    (3.2, 36, [48, 52, 55, 60], 3.2),
+    (6.4, 34, [46, 50, 53, 58], 3.2),
+    (9.6, 38, [50, 54, 57, 62], 4.8),
+    (14.4, 38, [50, 57, 62],     4.8),
 ]
 for ct, cbass, cnotes, cdur in sunset_chords:
-    add_stereo(bus_orch, ct, synth_strings(cbass, cdur, vel=0.68), pan=0.0)
+    add_stereo(bus_orch, tl.ACT6 + ct, synth_strings(cbass, cdur, vel=0.68), pan=0.0)
     for idx, cn in enumerate(cnotes):
-        add_stereo(bus_orch, ct, synth_strings(cn, cdur, vel=0.45), pan=-0.4 + 0.28*idx)
-    if ct < 76.0:
-        add_stereo(bus_orch, ct, synth_brass(cnotes[-1], cdur * 0.85, vel=0.62), pan=0.15)
-        add_stereo(bus_perc, ct, synth_timpani(cbass, vel=0.65), pan=-0.1)
+        add_stereo(bus_orch, tl.ACT6 + ct, synth_strings(cn, cdur, vel=0.45), pan=-0.4 + 0.28*idx)
+    if ct < 10.5:
+        add_stereo(bus_orch, tl.ACT6 + ct, synth_brass(cnotes[-1], cdur * 0.85, vel=0.62), pan=0.15)
+        add_stereo(bus_perc, tl.ACT6 + ct, synth_timpani(cbass, vel=0.65), pan=-0.1)
 
-add_stereo(bus_sfx, 68.8, sfx_magic_shimmer(3.2, vel=0.75), pan=0.0)
-add_stereo(bus_perc, 69.0, synth_cymbal(3.2, vel=0.45), pan=0.0)
+add_stereo(bus_sfx, tl.ACT6 + 3.3, sfx_magic_shimmer(3.2, vel=0.75), pan=0.0)
+add_stereo(bus_perc, tl.ACT6 + 3.5, synth_cymbal(3.2, vel=0.45), pan=0.0)
 
 horizon_mel = [
-    (66.0, 69, 1.4, 0.78), (67.4, 72, 1.2, 0.82), (68.7, 76, 2.2, 0.90),
-    (71.0, 74, 0.9, 0.82), (71.9, 70, 1.5, 0.80), (73.4, 72, 1.5, 0.82),
-    (75.1, 74, 4.2, 0.88),
+    (0.5, 69, 1.4, 0.78), (1.9, 72, 1.2, 0.82), (3.2, 76, 2.2, 0.90),
+    (5.5, 74, 0.9, 0.82), (6.4, 70, 1.5, 0.80), (7.9, 72, 1.5, 0.82),
+    (9.6, 74, 4.2, 0.88),
 ]
 for mt, mm, md, mv in horizon_mel:
-    add_stereo(bus_orch, mt, synth_brass(mm, md, vel=mv), pan=0.08)
-    add_stereo(bus_orch, mt, synth_bell_harpsi(mm + 12, md * 0.8, vel=0.35), pan=-0.25)
+    add_stereo(bus_orch, tl.ACT6 + mt, synth_brass(mm, md, vel=mv), pan=0.08)
+    add_stereo(bus_orch, tl.ACT6 + mt, synth_bell_harpsi(mm + 12, md * 0.8, vel=0.35), pan=-0.25)
 
 print("Applying stereo orchestral reverb & mastering...")
 def apply_reverb(stereo_in, wet=0.30):
@@ -573,7 +663,7 @@ mix[-fade_n:, 0] *= np.linspace(1.0, 0.0, fade_n)
 mix[-fade_n:, 1] *= np.linspace(1.0, 0.0, fade_n)
 
 pcm = np.clip(mix * 32767.0, -32768, 32767).astype(np.int16)
-out_path = "/tmp/pirates_show/soundtrack.wav"
+out_path = str(HERE / "soundtrack.wav")
 with wave.open(out_path, "wb") as wf:
     wf.setnchannels(2)
     wf.setsampwidth(2)
