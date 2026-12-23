@@ -1198,6 +1198,10 @@ int main(int argc, char** argv) {
     float flash_white = 0.0f;
     std::array<float, 24> smooth_bands{};
     float smooth_bass = 0.0f;
+    bool  act2_init = false;
+    float pearl_y_cur = 0.0f, pearl_vy = 0.0f;
+    float pearl_pitch_cur = 0.0f, pearl_vpitch = 0.0f;
+    float pearl_surge_x = 0.0f, pearl_vx = 0.0f;
 
     int raw_frame = 0;
     const int total_raw_frames = int(TOTAL_DUR * raw_fps);
@@ -1386,44 +1390,116 @@ int main(int argc, char** argv) {
             if (l2 > 0.05f) draw_lightning(cv, W*0.24f, 0, W*0.30f, hor + 4, 202u, l2);
             if (l3 > 0.05f) draw_lightning(cv, W*0.58f, 0, W*0.52f, hor + 6, 203u, l3);
 
-            // Background ocean layer
-            for (int x = 0; x < W; ++x) {
-                int wy = int(wave_y(float(x) + t * 28.0f, t * 0.85f, hor, 3.8f * sc, 1.0f));
-                for (int y = std::max(0, wy); y < H; ++y) {
-                    float d = (y - wy) / std::max(1.0f, float(H - wy));
-                    Color wc = lerp_col({0.04f, 0.14f, 0.22f}, {0.01f, 0.04f, 0.08f}, d);
-                    wc = wc + Color{0.25f, 0.40f, 0.58f} * (l_flash * 0.5f);
-                    if (y - wy < 2) wc = lerp_col(wc, {0.65f, 0.82f, 0.92f}, 0.45f);
-                    cv.set_px(x, y, wc);
+            // Asymmetric trochoidal storm swell (sharper crests, broader heavy troughs)
+            // Scaled in world units (x / sc) so wave cadence & feel stay weighty at any resolution
+            auto storm_swell = [&](float x_px, float tt, float base_y, float amp, float spd, float phase_off) -> float {
+                float u = x_px / std::max(sc, 0.25f);
+                float p1 = (u + tt * spd) * 0.042f + phase_off;          // ~3.9s primary ocean swell
+                float p2 = (u + tt * spd * 1.32f) * 0.068f + phase_off * 1.7f + 1.4f; // irregular cross-swell
+                float p3 = (u - tt * spd * 0.42f) * 0.135f + 0.6f;       // wind chop
+                // In canvas Y-down coords, +cos(2p) sharpens crests (min Y) & broadens troughs (max Y)
+                float s1 = std::sin(p1) + 0.24f * std::cos(2.0f * p1);
+                float s2 = (std::sin(p2) + 0.18f * std::cos(2.0f * p2)) * 0.44f;
+                float s3 = std::sin(p3) * 0.12f;
+                return base_y + (s1 + s2 + s3) * amp;
+            };
+
+            // Far & mid-background rolling storm ocean layers
+            for (int bg_l = 0; bg_l < 2; ++bg_l) {
+                float by  = hor + (bg_l == 0 ? 0.0f : 6.0f * sc);
+                float amp = (bg_l == 0 ? 3.2f : 4.8f) * sc;
+                float spd = (bg_l == 0 ? 22.0f : 31.0f);
+                float ph  = (bg_l == 0 ? 0.0f : 2.1f);
+                for (int x = 0; x < W; ++x) {
+                    int wy = int(storm_swell(float(x), t, by, amp, spd, ph));
+                    for (int y = std::max(0, wy); y < H; ++y) {
+                        float d = (y - wy) / std::max(1.0f, float(H - wy));
+                        Color wc = (bg_l == 0)
+                            ? lerp_col({0.035f, 0.12f, 0.19f}, {0.01f, 0.04f, 0.08f}, d)
+                            : lerp_col({0.03f, 0.145f, 0.22f}, {0.01f, 0.04f, 0.085f}, d);
+                        wc = wc + Color{0.25f, 0.40f, 0.58f} * (l_flash * 0.5f);
+                        if (y - wy < 2 && std::sin(float(x) / sc * 0.14f + t * 2.6f + bg_l) > 0.1f) {
+                            wc = lerp_col(wc, {0.68f, 0.84f, 0.94f}, bg_l == 0 ? 0.35f : 0.52f);
+                        }
+                        cv.set_px(x, y, wc);
+                    }
                 }
             }
 
-            // Hero Black Pearl riding the middle wave swell!
-            float ship_x = W * (0.46f + 0.06f * std::sin((t - 11.5f) * 0.45f)) + shx;
-            float wy_l = wave_y(ship_x - 18.0f*sc + t*42.0f, t, hor + 10.0f*sc, 5.8f*sc, 1.15f);
-            float wy_r = wave_y(ship_x + 18.0f*sc + t*42.0f, t, hor + 10.0f*sc, 5.8f*sc, 1.15f);
-            float ship_y = (wy_l + wy_r) * 0.5f - 1.5f * sc + shy;
-            float pitch  = std::atan2(wy_r - wy_l, 36.0f * sc) * 0.85f;
+            // Hero Black Pearl with damped buoyancy physics (weighty heave, rotational inertia & wave-slope surge)
             float pearl_sc = 1.48f * sc;
+            float base_ship_x = W * (0.44f + 0.07f * smoothstep(11.5f, 24.5f, t));
+            float ship_x_nom  = base_ship_x + pearl_surge_x * sc;
+            float ship_wave_y = hor + 10.5f * sc;
+            float ship_wave_amp = 5.4f * sc;
+            float ship_wave_spd = 36.0f;
+
+            // Sample 3 buoyancy stations along the hull (stern, midship, bow) on the active storm swell
+            float wy_stern = storm_swell(ship_x_nom - 23.0f * pearl_sc, t, ship_wave_y, ship_wave_amp, ship_wave_spd, 0.8f);
+            float wy_mid   = storm_swell(ship_x_nom,                    t, ship_wave_y, ship_wave_amp, ship_wave_spd, 0.8f);
+            float wy_bow   = storm_swell(ship_x_nom + 24.0f * pearl_sc, t, ship_wave_y, ship_wave_amp, ship_wave_spd, 0.8f);
+
+            float target_y     = (0.28f * wy_stern + 0.44f * wy_mid + 0.28f * wy_bow) - 2.2f * sc;
+            float target_pitch = clampf(std::atan2(wy_bow - wy_stern, 47.0f * pearl_sc) * 0.95f, -0.26f, 0.24f);
+
+            if (!act2_init) {
+                act2_init = true;
+                pearl_y_cur = target_y;
+                pearl_vy = 0.0f;
+                pearl_pitch_cur = target_pitch;
+                pearl_vpitch = 0.0f;
+                pearl_surge_x = 0.0f;
+                pearl_vx = 0.0f;
+            } else {
+                // Sub-stepped damped harmonic oscillators for heavy galleon mass & realistic phase lag
+                int steps = std::max(1, int(std::ceil(dt / 0.01f)));
+                float sdt = dt / float(steps);
+                for (int st = 0; st < steps; ++st) {
+                    float ay = (target_y - pearl_y_cur) * 11.0f - pearl_vy * 4.4f;
+                    pearl_vy += ay * sdt;
+                    pearl_y_cur += pearl_vy * sdt;
+
+                    float ap = (target_pitch - pearl_pitch_cur) * 8.5f - pearl_vpitch * 3.4f;
+                    pearl_vpitch += ap * sdt;
+                    pearl_pitch_cur += pearl_vpitch * sdt;
+
+                    // Subtle wave-slope surge: slides forward down crests, eases back climbing swells
+                    float target_surge = clampf(pearl_pitch_cur * 14.0f, -4.5f, 4.5f);
+                    float ax = (target_surge - pearl_surge_x) * 4.5f - pearl_vx * 3.2f;
+                    pearl_vx += ax * sdt;
+                    pearl_surge_x += pearl_vx * sdt;
+                }
+            }
+
+            float ship_x = base_ship_x + pearl_surge_x * sc + shx;
+            float ship_y = pearl_y_cur + shy;
+            float pitch  = pearl_pitch_cur;
 
             draw_galleon(cv, ship_x, ship_y, pearl_sc, pitch, 1.0f, SHIP_PEARL, t, l_flash);
 
-            // Bow spray erupting as ship pitches forward
-            if (rng.frand() < 0.75f) {
-                float bow_x = ship_x + 25.0f * pearl_sc;
-                float bow_y = ship_y + 2.0f * pearl_sc;
-                ps.spawn(bow_x, bow_y, rng.range(-25, 18), rng.range(-36, -12),
-                         rng.range(0.35f, 0.85f), rng.range(0.9f, 1.8f),
-                         {0.78f, 0.90f, 0.98f}, false, 65.0f);
+            // Reactive bow-slam spray: erupts dramatically when the prow plunges into an oncoming crest!
+            float bow_x  = ship_x + std::cos(pitch) * 23.0f * pearl_sc;
+            float bow_y  = ship_y + std::sin(pitch) * 23.0f * pearl_sc + 1.5f * pearl_sc;
+            float bow_vy = pearl_vy + 23.0f * pearl_sc * pearl_vpitch;
+            bool slamming = (bow_vy > 6.0f * sc && bow_y > wy_bow - 5.0f * sc);
+            int spray_n = slamming ? 4 : (rng.frand() < 0.30f ? 1 : 0);
+            for (int sp = 0; sp < spray_n; ++sp) {
+                float pwr = slamming ? 1.35f : 0.72f;
+                ps.spawn(bow_x + rng.range(-3.0f, 3.0f) * sc, bow_y,
+                         rng.range(-34.0f, 10.0f) * pwr, rng.range(-44.0f, -14.0f) * pwr,
+                         rng.range(0.35f, 0.90f), rng.range(0.85f, 1.75f),
+                         lerp_col({0.72f, 0.88f, 0.96f}, {0.95f, 0.98f, 1.0f}, slamming ? 0.65f : 0.25f),
+                         false, 68.0f);
             }
 
             // Foreground crashing dark emerald-indigo storm waves overlapping hull bottom!
             for (int layer = 0; layer < 2; ++layer) {
-                float by = hor + (12.0f + layer * 10.5f) * sc;
-                float amp = (6.2f + layer * 2.8f) * sc;
-                float spd = (44.0f + layer * 24.0f);
+                float by  = hor + (12.8f + layer * 10.5f) * sc;
+                float amp = (5.6f + layer * 2.4f) * sc;
+                float spd = (layer == 0 ? 38.0f : 50.0f);
+                float ph  = (layer == 0 ? 0.8f : 3.4f);
                 for (int x = 0; x < W; ++x) {
-                    float yf = wave_y(float(x) + t * spd, t * (1.0f + layer*0.2f), by, amp, 1.25f) + shy;
+                    float yf = storm_swell(float(x), t, by, amp, spd, ph) + shy;
                     int wy = int(yf);
                     for (int y = std::max(0, wy); y < H; ++y) {
                         float depth = (y - wy) / std::max(1.0f, float(H - wy));
@@ -1431,8 +1507,8 @@ int main(int argc, char** argv) {
                             ? lerp_col({0.03f, 0.16f, 0.24f}, {0.01f, 0.05f, 0.10f}, depth)
                             : lerp_col({0.02f, 0.11f, 0.18f}, {0.005f, 0.02f, 0.05f}, depth);
                         col = col + Color{0.25f, 0.42f, 0.58f} * (l_flash * 0.5f);
-                        // Whitecap foam crests
-                        if (y - wy <= 1 && (std::sin(x * 0.18f + t * 4.0f) > -0.2f)) {
+                        // Whitecap foam concentrated along upper crests
+                        if (y - wy <= 1 && (yf < by - amp * 0.15f || std::sin(float(x)/sc * 0.16f + t * 3.0f) > 0.35f)) {
                             col = lerp_col(col, {0.82f, 0.92f, 0.98f}, 0.72f);
                         }
                         cv.set_px(x, y, col);
