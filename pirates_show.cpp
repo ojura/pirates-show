@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -1011,8 +1013,7 @@ struct TermGuard {
             raw.c_cc[VMIN] = 0;
             raw.c_cc[VTIME] = 0;
             tcsetattr(STDIN_FILENO, TCSANOW, &raw);
-            int fl = fcntl(STDIN_FILENO, F_GETFL, 0);
-            fcntl(STDIN_FILENO, F_SETFL, fl | O_NONBLOCK);
+            // Use poll() for non-blocking stdin so shared PTY stdout stays blocking!
             active = true;
         }
         // Alt screen + hide cursor + clear
@@ -1124,9 +1125,13 @@ int main(int argc, char** argv) {
             cv.resize(cols, (rows - 3) * 2);
         }
 
-        // Check keyboard input (non-blocking)
+        // Check keyboard input via poll() without setting O_NONBLOCK on shared PTY fd
         char ch = 0;
-        while (read(STDIN_FILENO, &ch, 1) == 1) {
+        auto has_key = []() {
+            pollfd pfd{STDIN_FILENO, POLLIN, 0};
+            return poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN);
+        };
+        while (has_key() && read(STDIN_FILENO, &ch, 1) == 1) {
             if (ch == 'q' || ch == 'Q' || ch == 27 || ch == 3) {
                 g_quit = 1;
             } else if (ch == ' ') {
@@ -1814,35 +1819,47 @@ int main(int argc, char** argv) {
         out_buf.append("\r\n");
 
         // Main Half-Block Canvas (Rows 2 .. rows-2)
+        // Quantize to 64 levels/channel (262k colors) + space optimization when top==bot
         uint32_t last_fg = 0xFFFFFFFFu, last_bg = 0xFFFFFFFFu;
         int cell_rows = H / 2;
         for (int cy_r = 0; cy_r < cell_rows; ++cy_r) {
             size_t row_top = size_t(cy_r * 2) * W;
             size_t row_bot = size_t(cy_r * 2 + 1) * W;
             for (int x = 0; x < W; ++x) {
-                uint8_t tr = to_u8(cv.r[row_top + x]);
-                uint8_t tg = to_u8(cv.g[row_top + x]);
-                uint8_t tb = to_u8(cv.b[row_top + x]);
-                uint8_t br = to_u8(cv.r[row_bot + x]);
-                uint8_t bg = to_u8(cv.g[row_bot + x]);
-                uint8_t bb = to_u8(cv.b[row_bot + x]);
+                uint8_t tr = to_u8(cv.r[row_top + x]) & 0xFCu;
+                uint8_t tg = to_u8(cv.g[row_top + x]) & 0xFCu;
+                uint8_t tb = to_u8(cv.b[row_top + x]) & 0xFCu;
+                uint8_t br = to_u8(cv.r[row_bot + x]) & 0xFCu;
+                uint8_t bg = to_u8(cv.g[row_bot + x]) & 0xFCu;
+                uint8_t bb = to_u8(cv.b[row_bot + x]) & 0xFCu;
                 uint32_t fg = (uint32_t(tr) << 16) | (uint32_t(tg) << 8) | tb;
                 uint32_t bgk = (uint32_t(br) << 16) | (uint32_t(bg) << 8) | bb;
-                if (fg != last_fg) {
-                    out_buf.append("\x1b[38;2;");
-                    append_u8(out_buf, tr); out_buf.push_back(';');
-                    append_u8(out_buf, tg); out_buf.push_back(';');
-                    append_u8(out_buf, tb); out_buf.push_back('m');
-                    last_fg = fg;
+                if (fg == bgk) {
+                    if (bgk != last_bg) {
+                        out_buf.append("\x1b[48;2;");
+                        append_u8(out_buf, br); out_buf.push_back(';');
+                        append_u8(out_buf, bg); out_buf.push_back(';');
+                        append_u8(out_buf, bb); out_buf.push_back('m');
+                        last_bg = bgk;
+                    }
+                    out_buf.push_back(' ');
+                } else {
+                    if (fg != last_fg) {
+                        out_buf.append("\x1b[38;2;");
+                        append_u8(out_buf, tr); out_buf.push_back(';');
+                        append_u8(out_buf, tg); out_buf.push_back(';');
+                        append_u8(out_buf, tb); out_buf.push_back('m');
+                        last_fg = fg;
+                    }
+                    if (bgk != last_bg) {
+                        out_buf.append("\x1b[48;2;");
+                        append_u8(out_buf, br); out_buf.push_back(';');
+                        append_u8(out_buf, bg); out_buf.push_back(';');
+                        append_u8(out_buf, bb); out_buf.push_back('m');
+                        last_bg = bgk;
+                    }
+                    out_buf.append("\xe2\x96\x80"); // ▀
                 }
-                if (bgk != last_bg) {
-                    out_buf.append("\x1b[48;2;");
-                    append_u8(out_buf, br); out_buf.push_back(';');
-                    append_u8(out_buf, bg); out_buf.push_back(';');
-                    append_u8(out_buf, bb); out_buf.push_back('m');
-                    last_bg = bgk;
-                }
-                out_buf.append("\xe2\x96\x80"); // ▀
             }
             out_buf.append("\r\n");
         }
@@ -1878,22 +1895,30 @@ int main(int argc, char** argv) {
             else if (i == filled) out_buf.append("\x1b[38;2;255;255;255m\xe2\x97\x86\x1b[38;2;60;72;90m");
             else out_buf.append("\xe2\x94\x80");
         }
-        out_buf.append("\x1b[38;2;245;198;72m]   ");
+        out_buf.append("\x1b[38;2;245;198;72m]  ");
         out_buf.append("\x1b[0m\x1b[?2026l");
 
-        // Single atomic write
+        // Complete reliable write (retries EINTR / EAGAIN so frames are never truncated)
         const char* p = out_buf.data();
         size_t left = out_buf.size();
-        while (left > 0) {
+        while (left > 0 && !g_quit) {
             ssize_t wr = write(STDOUT_FILENO, p, left);
-            if (wr <= 0) break;
-            p += wr;
-            left -= size_t(wr);
+            if (wr > 0) {
+                p += wr;
+                left -= size_t(wr);
+            } else if (wr < 0 && errno == EINTR) {
+                continue;
+            } else if (wr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                pollfd pfd{STDOUT_FILENO, POLLOUT, 0};
+                poll(&pfd, 1, 20);
+            } else {
+                break;
+            }
         }
 
         // Cap at ~60 FPS
         auto elapsed = std::chrono::steady_clock::now() - now;
-        auto target = std::chrono::microseconds(16667);
+        auto target = std::chrono::microseconds(25000);
         if (elapsed < target) {
             std::this_thread::sleep_for(target - elapsed);
         }
