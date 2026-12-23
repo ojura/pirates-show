@@ -2034,20 +2034,24 @@ static void draw_treasure_hoard(Canvas& cv, float sc, float t, float curse, floa
         }
     }
 
-    // 6) Underground Cavern Lagoon in the immediate foreground reflecting gold & cursed moonlight!
+    // 6) Underground Cavern Lagoon in the immediate foreground with perspective aperiodic gold/emerald shimmer!
     int wy0 = std::max(0, int(water_y));
     for (int y = wy0; y < H; ++y) {
         float fy = float(y - wy0) / std::max(1.0f, float(H - wy0));
+        float p_depth = std::pow(fy + 0.12f, 0.55f);
+        float r_row = std::pow(fy + 0.04f, 0.52f) * 18.0f;
+        Color water_base = lerp_col(lerp_col({0.05f, 0.03f, 0.015f}, {0.01f, 0.06f, 0.07f}, curse),
+                                    lerp_col({0.02f, 0.012f, 0.008f}, {0.005f, 0.03f, 0.04f}, curse), fy);
+        Color ref_c = lerp_col({0.95f, 0.68f, 0.16f}, {0.22f, 0.95f, 0.82f}, curse * 0.82f);
         for (int x = 0; x < W; ++x) {
-            float rip = std::sin(x * 0.14f + t * 2.8f + fy * 14.0f) * std::cos(x * 0.06f - t * 1.9f);
+            float ux = float(x) / std::max(0.35f, sc);
+            float n_rip = vnoise2(ux * 0.11f / p_depth + 6.1f, r_row - t * 0.70f);
+            float n_glt = vnoise2(ux * 0.25f / p_depth - t * 0.25f + 14.9f, r_row * 1.6f + t * 0.50f);
             float center_gl = std::exp(-std::pow((float(x) - cx) / (W * (0.28f + fy * 0.15f)), 2.0f));
-            Color water_base = lerp_col(lerp_col({0.05f, 0.03f, 0.015f}, {0.01f, 0.06f, 0.07f}, curse),
-                                        lerp_col({0.02f, 0.012f, 0.008f}, {0.005f, 0.03f, 0.04f}, curse), fy);
-            Color ref_c = lerp_col({0.95f, 0.68f, 0.16f}, {0.22f, 0.95f, 0.82f}, curse * 0.82f);
-            float ref_amt = center_gl * (0.28f + 0.42f * std::max(0.0f, rip)) * (1.0f - fy * 0.45f);
-            // Shoreline foam/glint right at water edge
+            float band = smoothstep(0.38f, 0.80f, n_rip * 0.55f + n_glt * 0.55f);
+            float ref_amt = center_gl * (0.14f + 0.58f * band) * (1.0f - fy * 0.40f);
             float edge = (y - wy0 <= 1) ? 0.30f : 0.0f;
-            cv.set_px(x, y, water_base + ref_c * (ref_amt + edge * (0.4f + 0.6f * center_gl)));
+            cv.set_px(x, y, water_base * (0.86f + 0.28f * n_rip) + ref_c * (ref_amt + edge * (0.4f + 0.6f * center_gl)));
         }
     }
 }
@@ -3710,17 +3714,27 @@ int main(int argc, char** argv) {
                 cv.glow_circle(sun_x, hor, 12.0f * sc * green_flash, {0.75f, 1.0f, 0.88f}, green_flash * 0.75f);
             }
 
-            // Calm glittering Caribbean ocean with shimmering sun/emerald reflection path!
-            for (int y = int(hor); y < H; ++y) {
+            // Calm glittering Caribbean ocean with perspective aperiodic sun/emerald path (zero vertical column!)
+            for (int y = std::max(0, int(hor)); y < H; ++y) {
                 float fy = (y - hor) / std::max(1.0f, H - hor);
+                float p_depth = std::pow(fy + 0.06f, 0.58f);
+                float r_row = std::pow(fy + 0.02f, 0.52f) * 28.0f;
+                Color base_row = lerp_col({0.14f, 0.105f, 0.21f}, {0.015f, 0.042f, 0.108f}, fy);
+                Color ref_col = lerp_col({1.0f, 0.68f, 0.22f}, {0.15f, 1.0f, 0.58f}, green_flash * 0.88f);
                 for (int x = 0; x < W; ++x) {
-                    float rip = std::sin(x * 0.10f + t * 2.1f + fy * 22.0f) * std::cos(x * 0.045f - t * 1.2f);
-                    Color sea = lerp_col({0.14f, 0.11f, 0.22f}, {0.018f, 0.045f, 0.115f}, fy);
-                    float ref_x = (x - sun_x + rip * 4.5f) / (sun_r * (0.85f + fy * 2.8f));
-                    float glint = std::exp(-ref_x * ref_x * 2.2f) * (0.55f + 0.45f * std::max(0.0f, rip));
-                    float spark = std::pow(std::max(0.0f, rip), 6.0f) * std::exp(-ref_x * ref_x * 1.4f);
-                    Color ref_col = lerp_col({1.0f, 0.68f, 0.22f}, {0.15f, 1.0f, 0.58f}, green_flash * 0.88f);
-                    sea = sea + ref_col * (glint * (0.95f - fy * 0.35f) + spark * 0.55f);
+                    float ux = float(x) / std::max(0.35f, sc);
+                    float n_rip = vnoise2(ux * 0.085f / p_depth + 9.7f, r_row - t * 0.60f);
+                    float n_glt = vnoise2(ux * 0.22f  / p_depth - t * 0.26f + 27.3f, r_row * 1.75f + t * 0.48f);
+                    Color sea = base_row * (0.84f + 0.32f * n_rip);
+                    // Broad faint sky tint across ripple crests near horizon
+                    float wide_env = std::exp(-std::pow((float(x) - sun_x) / (sun_r * (2.6f + fy * 4.5f)), 2.0f));
+                    sea = sea + ref_col * (wide_env * smoothstep(0.55f, 0.88f, n_rip) * (0.16f - fy * 0.06f));
+                    // Core glittering sunset/emerald shimmer path matching Act I
+                    float ref_dx = (float(x) - sun_x + (n_rip - 0.5f) * 5.2f * sc) / (sun_r * (0.95f + fy * 3.1f));
+                    float env = std::exp(-ref_dx * ref_dx * 2.1f);
+                    float glint_band = smoothstep(0.34f, 0.78f, n_rip * 0.54f + n_glt * 0.56f);
+                    float spark = std::pow(clampf(n_glt * 1.08f, 0.0f, 1.0f), 4.0f) * 0.70f;
+                    sea = sea + ref_col * (env * (0.18f + 0.78f * glint_band + spark) * (0.92f - fy * 0.30f));
                     cv.set_px(x, y, sea);
                 }
             }
