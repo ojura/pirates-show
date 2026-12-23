@@ -2160,7 +2160,7 @@ static void draw_kraken_tentacle(Canvas& cv, const KrakenTentacle& td,
     // Physical plunge beneath waterline: never alpha-ghost!
     if (limb_sink >= 1.25f) return;
 
-    const float sink_px = limb_sink * (td.len * 0.88f + 16.0f) * sc;
+    const float sink_px = limb_sink * (td.len * 0.84f + 12.0f) * sc;
     const float bx = cx + td.base_x * sc;
     const float by = cy + td.base_y * sc;
 
@@ -2362,11 +2362,12 @@ struct KrakenState {
 
 // Computes concave maelstrom engulfment lip Y for any column x so Kraken vanishes *behind* boiling water!
 static inline float kraken_waterline_y(float x, float cx, float cy, float sc, float t, float boil_amt) {
-    float dx = (x - cx) / std::max(1.0f, 38.0f * sc);
-    float bowl = -std::exp(-dx * dx * 1.4f) * 3.8f * sc; // center throat pulls slightly deeper/higher
-    float churn = std::sin(x * 0.19f + t * 14.0f) * (1.1f + 2.4f * boil_amt) * sc
-                + std::cos(x * 0.37f - t * 19.0f) * (0.6f + 1.4f * boil_amt) * sc;
-    return cy + 25.5f * sc + bowl + churn;
+    float dx = (x - cx) / std::max(1.0f, 44.0f * sc);
+    float bowl = -std::exp(-dx * dx * 1.25f) * 2.8f * sc;
+    // Broad rolling swell contour + delicate ripple (zero jagged sawtooth spikes!)
+    float roll = std::sin(x * 0.065f + t * 4.2f) * (0.65f + 0.55f * boil_amt) * sc
+               + std::cos(x * 0.125f - t * 5.8f) * (0.30f + 0.25f * boil_amt) * sc;
+    return cy + 25.2f * sc + bowl + roll;
 }
 
 static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
@@ -2501,10 +2502,15 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
                     : lerp_col(m_dark,  m_mid,  clampf((shade - 0.45f) / 0.65f, 0.0f, 1.0f));
                 col = col + m_spec * (spec * (0.40f + 0.65f * l_flash) + rim * 0.48f);
 
-                // Permanent bruised/soot burn blotches across the head
+                // Focused blast charring around the ruptured crown fissure, mouth collar & gill vents
                 if (scorch > 0.05f) {
-                    float blotch = vnoise2(u * 4.8f + 5.2f, dy * 4.8f + 9.4f);
-                    col = lerp_col(col, {0.03f, 0.015f, 0.018f}, smoothstep(0.32f, 0.78f, blotch) * scorch * 0.72f);
+                    float grain = 0.65f * vnoise2(u * 9.5f + 5.2f, dy * 9.5f + 9.4f)
+                                + 0.35f * vnoise2(u * 19.0f - 2.1f, dy * 19.0f + 3.7f);
+                    float d_mouth = std::exp(-(u * u * 1.4f + (dy - 0.58f) * (dy - 0.58f) * 3.8f));
+                    float d_crack = std::exp(-std::pow((dx - 0.14f) / 0.28f, 2.0f)) * smoothstep(0.10f, -0.75f, dy);
+                    float d_gill  = std::exp(-std::pow((std::fabs(u) - 0.84f) / 0.28f, 2.0f) - std::pow((dy - 0.42f) / 0.32f, 2.0f));
+                    float soot_m  = clampf((d_mouth * 0.62f + d_crack * 0.72f + d_gill * 0.58f) * (0.62f + 0.55f * grain) * scorch, 0.0f, 0.82f);
+                    col = lerp_col(col, {0.035f, 0.015f, 0.018f}, soot_m);
                 }
 
                 // Pulsing bioluminescent war-stripes while roaring
@@ -2560,22 +2566,53 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
             cv.fill_circle(gx, gy, cr_r * 0.72f, lerp_col({0.35f, 0.04f, 0.04f}, {1.0f, 0.58f, 0.14f}, ks.gill_vent), 0.95f);
 
             if (ks.gill_vent > 0.02f) {
-                for (int p_i = 0; p_i < 8; ++p_i) {
-                    float pf = float(p_i) / 7.0f;
-                    float wob_y = std::sin(t * 48.0f - p_i * 1.25f + s * 2.1f) * (1.2f + pf * 4.2f) * sc;
-                    float curl_up = -pf * pf * 6.8f * sc; // plumes rise slightly as they expand
-                    float reach = (2.5f + pf * (18.0f + 16.0f * ks.gill_vent)) * sc;
-                    float px_p = gx + float(s) * reach;
-                    float py_p = gy + wob_y + curl_up;
-                    float prad = (2.0f + pf * 5.2f) * (0.65f + 0.55f * ks.gill_vent) * sc;
-                    if (pf > 0.42f) {
-                        // Billowing dark soot/steam outer cuff
-                        cv.fill_circle(px_p, py_p, prad * 1.18f, {0.14f, 0.10f, 0.11f}, (1.0f - pf * 0.55f) * ks.gill_vent * 0.72f);
-                    }
-                    Color pc = lerp_col({1.0f, 0.96f, 0.70f}, {0.95f, 0.24f, 0.04f}, clampf(pf * 1.25f, 0.0f, 1.0f));
-                    cv.fill_circle(px_p, py_p, prad * (1.0f - pf * 0.35f), pc, (1.0f - pf * 0.42f) * ks.gill_vent * 0.90f);
+                const float gv = clampf(ks.gill_vent, 0.0f, 1.25f);
+                const float jlen = (16.0f + 22.0f * gv) * sc;
+                const float jw0  = (2.6f + 1.8f * gv) * sc;
+                const float fs   = float(s);
+
+                // Continuous dark soot/steam outer exhaust ribbon curving upward with turbulence
+                std::vector<std::pair<float,float>> soot_up, soot_lo;
+                const int N_RIB = 9;
+                for (int r_i = 0; r_i < N_RIB; ++r_i) {
+                    float f = float(r_i) / float(N_RIB - 1);
+                    float rx = gx + fs * (f * jlen * 1.28f);
+                    float cy_r = gy - f * f * 8.2f * sc + std::sin(t * 36.0f - f * 7.5f + fs * 1.7f) * (0.7f + f * 2.4f) * sc;
+                    float hw = jw0 * (0.85f + f * 1.55f) * (1.0f - smoothstep(0.68f, 1.0f, f) * 0.72f);
+                    soot_up.push_back({rx, cy_r - hw});
+                    soot_lo.push_back({rx, cy_r + hw});
                 }
-                cv.glow_circle(gx + float(s) * 2.5f * sc, gy, 10.5f * sc * ks.gill_vent, {1.0f, 0.50f, 0.10f}, ks.gill_vent * 0.80f);
+                std::vector<std::pair<float,float>> soot_poly = soot_up;
+                for (int r_i = N_RIB - 1; r_i >= 0; --r_i) soot_poly.push_back(soot_lo[r_i]);
+                cv.fill_poly(soot_poly, {0.10f, 0.06f, 0.07f}, clampf(gv * 0.62f, 0.0f, 0.68f));
+
+                // Continuous jagged crimson-orange supersonic flame tongue
+                std::vector<std::pair<float,float>> fl_up, fl_lo;
+                for (int r_i = 0; r_i < 8; ++r_i) {
+                    float f = float(r_i) / 7.0f;
+                    float rx = gx + fs * (f * jlen * 0.96f);
+                    float wob = std::sin(t * 58.0f - f * 9.0f + fs * 2.3f) * (0.5f + f * 1.6f) * sc;
+                    float jag = (r_i % 2 == 1) ? 1.26f : 0.74f;
+                    float cy_f = gy - f * f * 4.2f * sc + wob;
+                    float hw = jw0 * (1.0f - f * 0.88f) * jag;
+                    fl_up.push_back({rx, cy_f - hw});
+                    fl_lo.push_back({rx, cy_f + hw});
+                }
+                std::vector<std::pair<float,float>> fl_poly = fl_up;
+                for (int r_i = 7; r_i >= 0; --r_i) fl_poly.push_back(fl_lo[r_i]);
+                cv.fill_poly(fl_poly, {1.0f, 0.28f, 0.04f}, clampf(gv * 0.92f, 0.0f, 0.96f));
+
+                // Razor-hot white-gold inner jet core
+                std::vector<std::pair<float,float>> core_poly = {
+                    {gx, gy - jw0 * 0.48f},
+                    {gx + fs * jlen * 0.38f, gy - jw0 * 0.32f + std::sin(t * 62.0f + fs) * 0.6f * sc},
+                    {gx + fs * jlen * 0.64f, gy - 1.2f * sc + std::cos(t * 54.0f + fs) * 0.8f * sc},
+                    {gx + fs * jlen * 0.38f, gy + jw0 * 0.32f},
+                    {gx, gy + jw0 * 0.48f}
+                };
+                cv.fill_poly(core_poly, {1.0f, 0.96f, 0.66f}, clampf(gv * 0.95f, 0.0f, 0.98f));
+                // Compact tight nozzle flash right at the torn gill slit
+                cv.glow_circle(gx + fs * 1.8f * sc, gy, 5.8f * sc * std::min(gv, 1.0f), {1.0f, 0.52f, 0.12f}, std::min(gv, 1.0f) * 0.68f);
             }
         }
     }
@@ -2603,7 +2640,7 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
                 float twist = ks.jaw_unhinge * (0.14f * std::sin(dx * 3.1f + 0.9f) + 0.12f * dx * dy);
                 float r  = std::sqrt(dx * dx + dy * dy);
                 float ang = std::atan2(dy, dx);
-                float lip_wobble = 1.0f + twist + (0.055f + 0.08f * ks.blast_shock) * std::sin(ang * (9.0f + ks.jaw_unhinge * 3.0f) + t * 3.8f);
+                float lip_wobble = 1.0f + twist + (0.042f + 0.036f * ks.blast_shock) * std::sin(ang * (9.0f + ks.jaw_unhinge * 2.0f) + t * 3.8f);
                 float rn = r / std::max(0.55f, lip_wobble);
                 if (rn > 1.26f) continue;
 
@@ -2658,25 +2695,25 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
             }
         }
 
-        // Glossy wet saliva/slime strands stretching across jaws
+        // Thin tapered outer-corner saliva wisps (keeps the dark gaping gullet center terrifyingly clear!)
         if (ks.drool_amt > 0.04f && maw_ry > 5.0f * sc && inner_blast < 0.25f) {
-            const float strand_u[7] = {-0.72f, -0.46f, -0.22f, 0.04f, 0.28f, 0.52f, 0.74f};
-            for (int si = 0; si < 7; ++si) {
+            const float strand_u[4] = {-0.76f, -0.56f, 0.58f, 0.78f};
+            for (int si = 0; si < 4; ++si) {
                 float u = strand_u[si];
                 float rim_y = std::sqrt(std::max(0.0f, 1.0f - u * u)) * maw_ry * 0.92f;
-                float lx_s = u * maw_rx * 0.92f;
-                float sway = std::sin(t * 9.5f + si * 1.7f) * (1.2f + ks.lunge * 1.5f) * sc;
-                Color slime_c = lerp_col({0.68f, 0.88f, 0.84f}, {0.95f, 1.0f, 0.96f}, 0.55f + 0.45f * l_flash);
-                float sa = ks.drool_amt * (0.45f + 0.35f * (1.0f - std::fabs(u))) * (1.0f - inner_blast * 3.0f);
+                float lx_s = u * maw_rx * 0.90f;
+                float bow  = (u < 0 ? 1.0f : -1.0f) * (1.25f + 0.55f * std::sin(t * 8.2f + si * 2.1f)) * sc;
+                Color slime_c = lerp_col({0.64f, 0.86f, 0.82f}, {0.94f, 1.0f, 0.96f}, 0.50f + 0.50f * l_flash);
+                float sa = ks.drool_amt * (0.34f + 0.22f * (si % 2)) * (1.0f - inner_blast * 3.2f);
                 if (sa > 0.02f) {
                     auto [x0s, y0s] = to_world(lx_s, maw_off_y - rim_y);
-                    auto [xms, yms] = to_world(lx_s + sway * 0.6f, maw_off_y);
+                    auto [xms, yms] = to_world(lx_s + bow, maw_off_y);
                     auto [x1s, y1s] = to_world(lx_s, maw_off_y + rim_y);
-                    cv.draw_thick_line(x0s, y0s, xms, yms, 0.68f * sc, slime_c, sa);
-                    cv.draw_thick_line(xms, yms, x1s, y1s, 0.58f * sc, slime_c, sa * 0.85f);
-                    float bead_f = std::fmod(t * 0.9f + si * 0.29f, 1.0f);
-                    auto [bxd, byd] = to_world(lx_s + sway * 0.6f * std::sin(bead_f * PI), lerpf(maw_off_y - rim_y, maw_off_y + rim_y, bead_f));
-                    cv.fill_circle(bxd, byd, 0.82f * sc, {0.95f, 1.0f, 0.98f}, sa * 0.90f);
+                    cv.draw_thick_line(x0s, y0s, xms, yms, 0.36f * sc, slime_c, sa);
+                    cv.draw_thick_line(xms, yms, x1s, y1s, 0.32f * sc, slime_c, sa * 0.82f);
+                    float bead_f = std::fmod(t * 0.85f + si * 0.37f, 1.0f);
+                    auto [bxd, byd] = to_world(lx_s + bow * std::sin(bead_f * PI), lerpf(maw_off_y - rim_y, maw_off_y + rim_y, bead_f));
+                    cv.fill_circle(bxd, byd, 0.48f * sc, {0.95f, 1.0f, 0.98f}, sa * 0.85f);
                 }
             }
         }
@@ -2765,16 +2802,30 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
                     Color iris = lerp_col({0.88f, 0.12f, 0.02f}, {1.0f, 0.92f, 0.34f},
                                           clampf(core * 1.35f + eye_shock * 0.45f + agony * 0.35f, 0.0f, 1.0f));
                     if (ks.eye_roll > 0.05f) {
-                        // Burst red sclera veins & clouded milky pale iris!
-                        float vein = smoothstep(0.60f, 0.85f, std::fabs(std::sin(std::atan2(ly, lx) * 7.0f + float(s))));
-                        Color dead_eye = lerp_col({0.94f, 0.92f, 0.78f}, {0.82f, 0.12f, 0.08f}, vein * 0.75f);
-                        iris = lerp_col(iris, dead_eye, ks.eye_roll * 0.86f);
+                        // Organic branching crimson veins using 2-octave ridged vnoise2 (zero pinwheel slices!)
+                        float vn1 = 1.0f - std::fabs(vnoise2(lx * 3.1f + float(s) * 4.7f + 2.3f, ly * 3.1f + 6.1f) * 2.0f - 1.0f);
+                        float vn2 = 1.0f - std::fabs(vnoise2(lx * 6.4f - 1.2f, ly * 6.4f + float(s) * 3.3f) * 2.0f - 1.0f);
+                        float outer_k = smoothstep(0.18f, 0.92f, std::sqrt(d));
+                        float vein = smoothstep(0.76f, 0.94f, 0.62f * vn1 + 0.38f * vn2) * outer_k;
+                        // Bruised pale-yellow-grey sclera + dark crimson hemorrhages near rim
+                        Color dead_eye = lerp_col({0.84f, 0.78f, 0.56f}, {0.56f, 0.08f, 0.06f}, clampf(vein * 0.95f + outer_k * outer_k * 0.38f, 0.0f, 1.0f));
+                        // Slight hazy amber-milk film over dead eye center
+                        dead_eye = lerp_col(dead_eye, {0.95f, 0.91f, 0.76f}, (1.0f - std::sqrt(d)) * 0.45f);
+                        iris = lerp_col(iris, dead_eye, ks.eye_roll * 0.90f);
                     }
                     // Impact frame burns eyes pure blinding white-hot!
                     if (imp > 0.04f) iris = lerp_col(iris, {1.0f, 1.0f, 0.96f}, imp);
 
-                    float lid = smoothstep(-1.05f, -0.45f, ly);
-                    iris = iris * lerpf(0.32f, 1.0f, lid);
+                    // Swollen bruised eyelids squint unevenly shut in pain!
+                    float squint = ks.eye_roll * (s < 0 ? 0.62f : 0.44f);
+                    if (ly < -1.0f + squint * 1.15f) {
+                        iris = lerp_col({0.07f, 0.02f, 0.03f}, {0.16f, 0.04f, 0.05f}, clampf(scorch, 0.0f, 1.0f));
+                    } else if (ly > 1.0f - squint * 0.48f) {
+                        iris = Color{0.08f, 0.025f, 0.035f};
+                    } else {
+                        float lid = smoothstep(-1.05f + squint * 1.15f, -0.45f + squint * 0.85f, ly);
+                        iris = iris * lerpf(0.28f, 1.0f, lid);
+                    }
 
                     // Pupil shrinks to terrified pinprick & rolls wildly UP into the skull after boom #2!
                     float px_shift = lx - clampf(ks.target_dx * 0.28f * (1.0f - ks.eye_roll), -0.32f, 0.32f)
@@ -2808,6 +2859,12 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
         auto [bh1, bhy1] = to_world(ex_l + float(s) * 3.8f * sc, ey_l + (b_out_y - 0.7f) * sc);
         cv.draw_thick_line(bh0, bhy0, bh1, bhy1, 0.75f * sc,
                            lerp_col({0.46f, 0.18f, 0.28f}, {1.0f, 0.45f, 0.14f}, inner_blast * 0.7f), 0.82f);
+        // Dark glistening ink/soot tears streaming off outer corners when ruptured!
+        if (ks.eye_roll > 0.12f) {
+            auto [tx0, ty0] = to_world(ex_l + float(s) * erx * 0.65f, ey_l + ery * 0.52f);
+            float tlen = (2.8f + ks.eye_roll * 4.8f + 1.2f * std::sin(t * 7.0f + float(s))) * sc;
+            cv.draw_thick_line(tx0, ty0, tx0 + float(s) * 0.7f * sc, ty0 + tlen, 0.62f * sc, {0.06f, 0.015f, 0.045f}, ks.eye_roll * 0.88f);
+        }
     }
 }
 
@@ -3927,20 +3984,22 @@ int main(int argc, char** argv) {
             float death_collapse = smoothstep(hit_t2 + 0.25f, 64.15f, t);
             int   teeth_damage   = (t >= hit_t2) ? 2 : (t >= hit_t1 ? 1 : 0);
 
-            // Physical submersion straight beneath the boiling vortex lip (100% OPAQUE, ZERO ghost fade!)
-            float head_sink = smoothstep(63.10f, 64.35f, t) * 1.32f;
+            // Dramatic defeat pacing: HOLD mangled blind-eyed wreck above water until 63.30s splash,
+            // then heavy opaque plunge through the smooth foaming meniscus (63.30..64.65s),
+            // leaving the LAST clutching right claw clinging above the ink vortex until 65.2s!
+            float head_sink = smoothstep(63.30f, 64.70f, t) * 1.18f;
             float bg_sinks[6] = {
-                smoothstep(63.65f, 64.80f, t) * 1.32f,
-                smoothstep(63.45f, 64.58f, t) * 1.32f,
-                smoothstep(63.20f, 64.25f, t) * 1.32f,
-                smoothstep(63.26f, 64.30f, t) * 1.32f,
-                smoothstep(63.82f, 64.96f, t) * 1.32f, // lingers clutching!
-                smoothstep(63.60f, 64.72f, t) * 1.32f,
+                smoothstep(63.80f, 64.95f, t) * 1.28f,
+                smoothstep(63.62f, 64.75f, t) * 1.28f,
+                smoothstep(63.40f, 64.45f, t) * 1.28f,
+                smoothstep(63.46f, 64.50f, t) * 1.28f,
+                smoothstep(64.12f, 65.18f, t) * 1.28f, // tall back right arm clings late!
+                smoothstep(63.76f, 64.86f, t) * 1.28f,
             };
             float fg_sinks[3] = {
-                smoothstep(63.55f, 64.68f, t) * 1.32f,
-                smoothstep(64.18f, 65.25f, t) * 1.32f, // LAST DESPERATE CLAW yanked under at 65.2s!
-                smoothstep(63.75f, 64.85f, t) * 1.32f,
+                smoothstep(63.75f, 64.85f, t) * 1.28f,
+                smoothstep(64.42f, 65.42f, t) * 1.22f, // FINAL DESPERATE CLAW visible at 64.65s, yanked at 65.3s!
+                smoothstep(63.92f, 64.98f, t) * 1.28f,
             };
 
             float maw_open     = std::max({roar, jaw_open_boost, jaw_unhinge * 0.90f});
@@ -4079,7 +4138,7 @@ int main(int argc, char** argv) {
             }
             // INTERNAL DETONATION #1 (62.50s): flame jets + shattered fangs + barrel staves + ink spray!
             if (t >= hit_t1 && !kraken_blast1) {
-                kraken_blast1 = true; shake = 8.2f; flash_white = 0.24f;
+                kraken_blast1 = true; shake = 8.5f; flash_white = 0.08f;
                 act5_pearl.kick(-11.0f, -2.5f * sc, -0.32f); // shockwave slams the Black Pearl back too!
                 for (int k = 0; k < 120; ++k) {
                     float ang = rng.range(0.0f, 2.0f * PI);
@@ -4102,7 +4161,7 @@ int main(int argc, char** argv) {
             }
             // INTERNAL DETONATION #2 (62.72s): skull crown rupture blast + massive ink & soot eruption!
             if (t >= hit_t2 && !kraken_blast2) {
-                kraken_blast2 = true; shake = 10.5f; flash_white = 0.30f;
+                kraken_blast2 = true; shake = 11.0f; flash_white = 0.11f;
                 act5_pearl.kick(-14.0f, -3.2f * sc, -0.40f);
                 for (int k = 0; k < 145; ++k) {
                     float ang = rng.range(0.0f, 2.0f * PI);
@@ -4203,18 +4262,27 @@ int main(int argc, char** argv) {
                             cv.g[idx] = bg_snap.g[idx];
                             cv.b[idx] = bg_snap.b[idx];
                         }
-                        // Boiling whitewater + ink meniscus line where sinking monster plunges through surface!
-                        if (head_sink > 0.02f && head_sink < 1.24f) {
-                            for (int dy = -2; dy <= 1; ++dy) {
-                                int yy = y_lip + dy;
-                                if ((unsigned)yy >= (unsigned)H) continue;
-                                size_t idx = size_t(yy) * W + x;
-                                float diff = std::fabs(cv.r[idx] - bg_snap.r[idx]) + std::fabs(cv.g[idx] - bg_snap.g[idx]) + std::fabs(cv.b[idx] - bg_snap.b[idx]);
-                                if (diff > 0.06f) {
-                                    float f_a = (dy == 0 ? 0.92f : 0.58f) * clampf(boil_amt + 0.35f, 0.0f, 1.0f);
-                                    Color mc = (dy < 0) ? lerp_col({0.84f, 0.96f, 1.0f}, {0.14f, 0.05f, 0.14f}, ink_w * 0.35f)
-                                                        : Color{0.92f, 0.98f, 1.0f};
-                                    cv.blend_px(x, yy, mc, f_a);
+                        // Soft clustered whitewater meniscus right where flesh breaks the smooth vortex lip!
+                        if (head_sink > 0.02f && head_sink < 1.22f) {
+                            size_t lip_idx = size_t(y_lip) * W + x;
+                            float lip_diff = std::fabs(cv.r[lip_idx] - bg_snap.r[lip_idx])
+                                           + std::fabs(cv.g[lip_idx] - bg_snap.g[lip_idx])
+                                           + std::fabs(cv.b[lip_idx] - bg_snap.b[lip_idx]);
+                            // Check 1px above too so thick tentacles crossing the lip get a lush wet seam
+                            int y_up = std::max(0, y_lip - 1);
+                            size_t up_idx = size_t(y_up) * W + x;
+                            float up_diff = std::fabs(cv.r[up_idx] - bg_snap.r[up_idx])
+                                          + std::fabs(cv.g[up_idx] - bg_snap.g[up_idx])
+                                          + std::fabs(cv.b[up_idx] - bg_snap.b[up_idx]);
+                            if (lip_diff > 0.06f || up_diff > 0.06f) {
+                                float fn = vnoise2(float(x) * 0.28f + t * 5.0f, t * 3.5f);
+                                float lip_frac = lip - float(y_lip);
+                                // Subtle shadow band directly above lip (wet contact), frothy foam crest on lip
+                                cv.blend_px(x, std::max(0, y_lip - 2), {0.06f, 0.12f, 0.18f}, 0.28f * fn);
+                                cv.blend_px(x, y_up, lerp_col({0.66f, 0.86f, 0.94f}, {0.92f, 0.98f, 1.0f}, fn), (0.45f + 0.35f * fn) * (1.0f - lip_frac * 0.35f));
+                                cv.blend_px(x, y_lip, lerp_col({0.80f, 0.94f, 0.99f}, {0.98f, 1.0f, 1.0f}, fn), 0.72f + 0.24f * fn);
+                                if (y_lip + 1 < H) {
+                                    cv.blend_px(x, y_lip + 1, lerp_col({0.58f, 0.80f, 0.90f}, {0.10f, 0.05f, 0.12f}, ink_w * 0.40f), 0.42f * fn);
                                 }
                             }
                         }
@@ -4323,44 +4391,57 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Controlled directional blast rim & sonic shock rings (preserves razor-sharp fangs, lips & shocked eyes!)
-            if (t >= 62.50f && t < 64.35f) {
-                float bf = (t - 62.50f) / 1.85f;
+            // Controlled directional blast core, crisp shockwave rings & anime radial impact lines!
+            if (t >= 62.50f && t < 64.15f) {
+                float bf = (t - 62.50f) / 1.65f;
                 float br = (8.0f + bf * 52.0f) * sc;
                 float bi = (1.0f - bf) * (1.0f - bf);
-                cv.glow_circle(maw_x, maw_y, std::min(br * 0.92f, 26.0f * sc), {1.0f, 0.34f, 0.04f}, bi * 0.58f);
-                cv.glow_circle(maw_x, maw_y, std::min(br * 0.46f, 13.0f * sc), {1.0f, 0.92f, 0.52f}, bi * 0.64f);
-                cv.draw_ring(maw_x, maw_y, br * 1.15f, (3.2f - bf * 1.6f) * sc, {1.0f, 0.78f, 0.24f}, bi * 0.92f, true);
+                cv.glow_circle(maw_x, maw_y, std::min(br * 0.80f, 20.0f * sc), {1.0f, 0.32f, 0.04f}, bi * 0.46f);
+                cv.glow_circle(maw_x, maw_y, std::min(br * 0.38f, 10.5f * sc), {1.0f, 0.94f, 0.56f}, bi * 0.56f);
+                cv.draw_ring(maw_x, maw_y, br * 1.15f, (2.6f - bf * 1.4f) * sc, {1.0f, 0.80f, 0.26f}, bi * 0.88f, true);
                 if (t >= 62.72f) {
-                    float bf2 = clampf((t - 62.72f) / 1.3f, 0.0f, 1.0f);
+                    float bf2 = clampf((t - 62.72f) / 1.25f, 0.0f, 1.0f);
                     float bi2 = (1.0f - bf2) * (1.0f - bf2);
-                    cv.draw_ring(maw_x, maw_y, (6.0f + bf2 * 58.0f) * sc, 2.2f * sc, {1.0f, 0.94f, 0.70f}, bi2 * 0.85f, true);
+                    cv.draw_ring(maw_x, maw_y, (6.0f + bf2 * 60.0f) * sc, 2.0f * sc, {1.0f, 0.95f, 0.72f}, bi2 * 0.82f, true);
                 }
+                // Razor-sharp radial impact speed-lines on both detonation impact frames!
+                auto draw_impact_rays = [&](float dt_hit, float dur, int seed_i, float max_len) {
+                    if (dt_hit < 0.0f || dt_hit >= dur) return;
+                    float ia = 1.0f - dt_hit / dur;
+                    for (int ri = 0; ri < 16; ++ri) {
+                        float a = float(ri) * (2.0f * PI / 16.0f) + std::sin(float(ri * 13 + seed_i)) * 0.16f;
+                        float r_in  = (14.0f + (ri % 3) * 6.0f + dt_hit * 190.0f) * sc;
+                        float r_out = r_in + (14.0f + (ri % 4) * 8.0f) * max_len * sc * ia;
+                        Color rc = (ri % 3 == 0) ? Color{1.0f, 0.98f, 0.84f} : Color{1.0f, 0.62f, 0.18f};
+                        cv.draw_thick_line(maw_x + std::cos(a) * r_in, maw_y + std::sin(a) * r_in * 0.84f,
+                                           maw_x + std::cos(a) * r_out, maw_y + std::sin(a) * r_out * 0.84f,
+                                           (0.45f + 0.55f * ia) * sc, rc, ia * 0.88f, true);
+                    }
+                };
+                draw_impact_rays(t - hit_t1, 0.085f, 1, 1.0f);
+                draw_impact_rays(t - hit_t2, 0.105f, 7, 1.25f);
             }
 
-            // Concussive horizontal RGB chromatic punch right on detonation peaks (decays in 0.18s)!
+            // Tight 1px chromatic punch strictly on the detonation peak (0.09s) BEFORE title text!
             {
-                float ca_a = 0.0f;
-                if (t >= hit_t1 && t < hit_t1 + 0.18f) ca_a = std::max(ca_a, 1.0f - (t - hit_t1) / 0.18f);
-                if (t >= hit_t2 && t < hit_t2 + 0.22f) ca_a = std::max(ca_a, (1.0f - (t - hit_t2) / 0.22f) * 1.25f);
-                int shift = int(std::round(clampf(ca_a, 0.0f, 1.25f) * 2.2f));
-                if (shift > 0) {
+                bool punch = (t >= hit_t1 && t < hit_t1 + 0.075f) || (t >= hit_t2 && t < hit_t2 + 0.095f);
+                if (punch) {
                     std::vector<float> r_copy = cv.r, b_copy = cv.b;
                     for (int y = 0; y < H; ++y) {
                         int row = y * W;
                         for (int x = 0; x < W; ++x) {
-                            cv.r[row + x] = r_copy[row + std::clamp(x - shift, 0, W - 1)];
-                            cv.b[row + x] = b_copy[row + std::clamp(x + shift, 0, W - 1)];
+                            cv.r[row + x] = r_copy[row + std::max(0, x - 1)];
+                            cv.b[row + x] = b_copy[row + std::min(W - 1, x + 1)];
                         }
                     }
                 }
             }
 
             float cap_a = smoothstep(52.0f, 53.2f, t) * (1.0f - smoothstep(57.2f, 58.4f, t));
-            draw_text_centered(cv, "RELEASE THE KRAKEN!", H * 0.11f, std::max(1, int(std::round(W / 115.0f))),
+            draw_text_centered(cv, "RELEASE THE KRAKEN!", H * 0.095f, std::max(1, int(std::round(W / 145.0f))),
                                {1.0f, 0.60f, 0.25f}, {0.95f, 0.12f, 0.15f}, cap_a);
-            float b_a = smoothstep(61.95f, 62.40f, t) * (1.0f - smoothstep(64.6f, 65.4f, t));
-            draw_text_centered(cv, "HELLO BEASTIE!", H * 0.10f, std::max(1, int(std::round(W / 120.0f))),
+            float b_a = smoothstep(61.95f, 62.35f, t) * (1.0f - smoothstep(64.8f, 65.4f, t));
+            draw_text_centered(cv, "HELLO BEASTIE!", H * 0.082f, std::max(1, int(std::round(W / 150.0f))),
                                {1.0f, 0.98f, 0.68f}, {1.0f, 0.44f, 0.06f}, b_a);
         }
 
