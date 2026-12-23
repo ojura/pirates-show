@@ -1089,12 +1089,11 @@ struct TermGuard {
         (void)!write(STDOUT_FILENO, seq, std::strlen(seq));
     }
     void disable() {
+        if (!active) return;
         const char* seq = "\x1b[0m\x1b[?25h\x1b[?1049l";
         (void)!write(STDOUT_FILENO, seq, std::strlen(seq));
-        if (active) {
-            tcsetattr(STDIN_FILENO, TCSANOW, &orig);
-            active = false;
-        }
+        tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+        active = false;
     }
     ~TermGuard() { disable(); }
 };
