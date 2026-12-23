@@ -1792,13 +1792,115 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
     cv.glow_circle(cx + 4.8f * sc, cy - 0.8f * sc, 5.4f * sc, eye_glow, (0.42f + 0.20f * pulse));
 }
 
-// 3D Rotating Aztec Gold Medallion (Act 3)
+// ---------------------------------------------------------------------------
+// 3D rotating Aztec gold medallion (Act 3): a ray-traced thick disc in perspective.
+// The direction of its rotation is readable because only the edge that faces the camera shows, the near
+// half is larger, brighter and sits lower than the far half, the lights stay fixed in the room, and the
+// two faces differ (cursed skull / sun stone).
+// ---------------------------------------------------------------------------
+// Obverse relief: Aztec skull with a slight frown inside the calendar rings. fx, fy in -1..1, y down.
+static float coin_height_skull(float fx, float fy) {
+    float r = std::sqrt(fx * fx + fy * fy);
+    float ang = std::atan2(fy, fx);
+    float h = 0.0f;
+    // Raised outer bevel rim + 20 Aztec calendar sun notches
+    if (r > 0.84f) h += 0.65f * (0.55f + 0.45f * std::cos(ang * 20.0f));
+    // Recessed circular channel
+    if (r > 0.70f && r <= 0.84f) h -= 0.42f;
+    // Inner beaded sunburst ring
+    if (r > 0.60f && r <= 0.70f) h += 0.55f * (0.5f + 0.5f * std::cos(ang * 16.0f));
+    // Radial glyphs in the mid-field, recessed around the skull
+    if (r <= 0.60f) h = 0.22f * std::cos(ang * 8.0f) * smoothstep(0.46f, 0.52f, r) - 0.34f;
+
+    const float x = fx / 1.13f, y = (fy + 0.015f) / 1.13f, ax = std::fabs(x);
+    auto ell = [](float px, float py, float rx, float ry) { return std::sqrt(px * px / (rx * rx) + py * py / (ry * ry)); };
+    const float cranium = ell(x, y + 0.12f, 0.36f, 0.34f);
+    const float cheek   = ell(ax - 0.22f, y - 0.05f, 0.16f, 0.14f);
+    const bool  jaw     = ax < 0.23f && y > 0.06f && y < 0.46f;
+    if (cranium >= 1.0f && cheek >= 1.0f && !jaw) return h;
+
+    h = 0.40f;
+    if (cranium < 1.0f) h = 0.78f - 0.50f * cranium * cranium;
+    if (cheek < 1.0f)   h = std::max(h, 0.80f - 0.34f * cheek); // cheekbones stand out over the jaw
+    // Brow ridge dipping toward the nose; it trims the top of the round sockets into a frown
+    const float brow = -0.105f - 0.42f * (ax - 0.05f);
+    const float above = brow - y;
+    if (above > 0.0f && above < 0.06f && ax > 0.03f && ax < 0.27f) h = 1.0f - above * 3.0f;
+    // Deep eye sockets
+    if (above < 0.0f && ell(ax - 0.142f, y + 0.07f, 0.122f, 0.128f) < 1.0f) h = -1.35f;
+    // Triangular nasal cavity
+    if (y > 0.02f && y < 0.19f && ax < 0.012f + 0.075f * (y - 0.02f) / 0.17f) h = -1.20f;
+    // Two rows of square teeth, grinning
+    if (ax < 0.205f && y > 0.245f && y < 0.435f) {
+        float tooth = std::cos(x * 62.0f);
+        h = (tooth < -0.30f || std::fabs(y - 0.335f) < 0.024f) ? -1.25f : 0.82f;
+    }
+    // Hairline crack from the crown toward one brow
+    if (std::fabs(x - (0.150f + 0.022f * std::sin(y * 52.0f))) < 0.011f && y > -0.44f && above > 0.05f) h = -0.35f;
+    return h;
+}
+
+// Reverse relief: sun stone with a ringed boss, eight long rays and a stepped fret band.
+static float coin_height_sun(float fx, float fy) {
+    float r = std::sqrt(fx * fx + fy * fy);
+    float ang = std::atan2(fy, fx);
+    if (r > 0.84f) return 0.65f * (0.55f + 0.45f * std::cos(ang * 20.0f)); // same rim as the obverse
+    if (r > 0.76f) return -0.42f;
+    if (r > 0.58f) { // stepped fret band
+        float u = ang / (2.0f * PI) * 16.0f;
+        u -= std::floor(u);
+        float step = (r < 0.67f) ? 0.78f : 0.42f;
+        return (u < step) ? 0.50f : -0.45f;
+    }
+    if (r > 0.53f) return -0.55f;
+    if (r > 0.24f) { // eight rays tapering outward
+        float u = ang / (2.0f * PI) * 8.0f;
+        u = std::fabs(u - std::floor(u + 0.5f)) * 2.0f;
+        float w = 0.92f * (0.54f - r) / 0.30f;
+        return (u < w) ? 0.62f - 0.45f * u : -0.40f;
+    }
+    if (r > 0.19f) return -0.60f;
+    return 0.80f - 9.0f * r * r;
+}
+
+// Reliefs baked once into prefiltered height maps, so carved lines do not crawl while the coin turns.
+struct CoinRelief {
+    static constexpr int N = 256;
+    std::vector<float> h;
+    explicit CoinRelief(float (*fn)(float, float)) : h(size_t(N) * N) {
+        std::vector<float> raw(size_t(N) * N);
+        for (int y = 0; y < N; ++y)
+            for (int x = 0; x < N; ++x) {
+                float acc = 0.0f;
+                for (int j = 0; j < 3; ++j)
+                    for (int i = 0; i < 3; ++i)
+                        acc += fn((x + (i + 0.5f) / 3.0f) / N * 2.0f - 1.0f, (y + (j + 0.5f) / 3.0f) / N * 2.0f - 1.0f);
+                raw[size_t(y) * N + x] = acc / 9.0f;
+            }
+        for (int y = 0; y < N; ++y)
+            for (int x = 0; x < N; ++x) {
+                float acc = 0.0f, wsum = 0.0f;
+                for (int j = -1; j <= 1; ++j)
+                    for (int i = -1; i <= 1; ++i) {
+                        float w = float((2 - std::abs(i)) * (2 - std::abs(j)));
+                        acc += w * raw[size_t(std::clamp(y + j, 0, N - 1)) * N + std::clamp(x + i, 0, N - 1)];
+                        wsum += w;
+                    }
+                h[size_t(y) * N + x] = acc / wsum;
+            }
+    }
+    float at(float u, float v) const { // bilinear; u, v in -1..1
+        float x = clampf((u * 0.5f + 0.5f) * N - 0.5f, 0.0f, N - 1.001f);
+        float y = clampf((v * 0.5f + 0.5f) * N - 0.5f, 0.0f, N - 1.001f);
+        int xi = int(x), yi = int(y);
+        float fx = x - xi, fy = y - yi;
+        const float* p = &h[size_t(yi) * N + xi];
+        return lerpf(lerpf(p[0], p[1], fx), lerpf(p[N], p[N + 1], fx), fy);
+    }
+};
+
 static void draw_aztec_coin(Canvas& cv, float cx, float cy, float R, float t, float curse_mix) {
-    float spin = t * 1.65f;
-    float cs = std::cos(spin);
-    float abs_cs = std::fabs(cs);
-    float rx = std::max(2.6f, R * abs_cs);
-    float rim_thick = R * 0.16f * std::fabs(std::sin(spin));
+    static const CoinRelief skull(coin_height_skull), sun(coin_height_sun);
 
     Color gold_hi   = lerp_col({1.00f, 0.94f, 0.48f}, {0.55f, 1.00f, 0.88f}, curse_mix * 0.78f);
     Color gold_mid  = lerp_col({0.84f, 0.56f, 0.10f}, {0.16f, 0.58f, 0.50f}, curse_mix * 0.78f);
@@ -1807,84 +1909,120 @@ static void draw_aztec_coin(Canvas& cv, float cx, float cy, float R, float t, fl
 
     cv.glow_circle(cx, cy, R * 1.55f, gold_hi, 0.24f + 0.25f * curse_mix);
 
-    // Heightmap function for the iconic Aztec Medallion relief
-    auto coin_height = [](float fx, float fy) -> float {
-        float r = std::sqrt(fx * fx + fy * fy);
-        float ang = std::atan2(fy, fx);
-        float h = 0.0f;
-        // Raised outer bevel rim + 20 Aztec calendar sun notches
-        if (r > 0.84f) h += 0.65f * (0.55f + 0.45f * std::cos(ang * 20.0f));
-        // Recessed circular channel
-        if (r > 0.70f && r <= 0.84f) h -= 0.42f;
-        // Inner beaded sunburst ring
-        if (r > 0.60f && r <= 0.70f) h += 0.55f * (0.5f + 0.5f * std::cos(ang * 16.0f));
-        // Subtle radial Mayan/Aztec glyphs in mid-field
-        if (r > 0.48f && r <= 0.60f) h += 0.25f * std::cos(ang * 8.0f) - 0.18f;
+    // Units: coin radius = 1. View space: x right, y down, z toward the camera.
+    struct V3 { float x, y, z; };
+    const float HALF_T = 0.090f;  // half thickness
+    const float CAM_D  = 2.7f;    // camera distance; close enough for clear perspective
+    const float PITCH  = 0.21f;   // camera looks slightly down on the coin
+    const float RELIEF = 0.055f;  // carving depth
+    const float spin = t * 1.65f;
+    const float cs = std::cos(spin), sn = std::sin(spin);
+    const float cp = std::cos(PITCH), sp = std::sin(PITCH);
+    auto to_view = [&](const V3& p) -> V3 { // spin around the vertical axis, then pitch
+        float x = p.x * cs + p.z * sn, z = -p.x * sn + p.z * cs;
+        return {x, p.y * cp + z * sp, -p.y * sp + z * cp};
+    };
+    auto to_coin = [&](const V3& p) -> V3 {
+        float y = p.y * cp - p.z * sp, z = p.y * sp + p.z * cp;
+        return {p.x * cs - z * sn, y, p.x * sn + z * cs};
+    };
+    auto dot = [](const V3& a, const V3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+    auto norm = [&](const V3& a) -> V3 { float l = 1.0f / std::sqrt(std::max(1e-9f, dot(a, a))); return {a.x * l, a.y * l, a.z * l}; };
 
-        // Bold sculpted Aztec skull centerpiece!
-        float cranium = std::sqrt((fx / 0.36f) * (fx / 0.36f) + ((fy + 0.12f) / 0.34f) * ((fy + 0.12f) / 0.34f));
-        float jaw     = (std::fabs(fx) < 0.23f && fy > 0.06f && fy < 0.46f) ? 0.0f : 1.0f;
-        float cheekL  = std::sqrt(((fx + 0.22f) / 0.16f) * ((fx + 0.22f) / 0.16f) + ((fy - 0.05f) / 0.14f) * ((fy - 0.05f) / 0.14f));
-        float cheekR  = std::sqrt(((fx - 0.22f) / 0.16f) * ((fx - 0.22f) / 0.16f) + ((fy - 0.05f) / 0.14f) * ((fy - 0.05f) / 0.14f));
-        if (cranium < 1.0f || jaw < 0.5f || cheekL < 1.0f || cheekR < 1.0f) {
-            float dome = clampf(1.0f - std::min(cranium, 1.0f) * 0.55f, 0.35f, 1.0f);
-            h = 0.72f * dome;
-            // Deep recessed eye sockets
-            float eyeL = std::sqrt(((fx + 0.14f) / 0.115f) * ((fx + 0.14f) / 0.115f) + ((fy + 0.08f) / 0.12f) * ((fy + 0.08f) / 0.12f));
-            float eyeR = std::sqrt(((fx - 0.14f) / 0.115f) * ((fx - 0.14f) / 0.115f) + ((fy + 0.08f) / 0.12f) * ((fy + 0.08f) / 0.12f));
-            if (eyeL < 1.0f || eyeR < 1.0f) h = -0.85f;
-            // Triangular nasal cavity
-            if (std::fabs(fx) < 0.075f * (1.0f - clampf((0.12f - fy) / 0.18f, 0.0f, 0.8f)) && fy > 0.03f && fy < 0.19f) {
-                h = -0.78f;
-            }
-            // Grinning vertical teeth slits along lower jaw
-            if (std::fabs(fx) < 0.20f && fy > 0.25f && fy < 0.43f) {
-                float tooth = std::cos(fx * 58.0f);
-                if (tooth < -0.25f || std::fabs(fy - 0.34f) < 0.025f) h = -0.65f;
-            }
-        }
-        return h;
+    // Lights fixed in the room: bright key from the upper left, a dimmer torch on the right, warm bounce from the hoard
+    const V3 key = norm({-0.55f, -0.50f, 0.70f}), torch = norm({0.86f, -0.12f, 0.50f}), bounce = norm({0.20f, 0.85f, 0.45f});
+
+    const V3 key_c = to_coin(key);
+    auto shade_hit = [&](const V3& n_view, const V3& p_view, const V3& ray, float cavity, float lit) -> Color {
+        V3 v = {-ray.x, -ray.y, -ray.z};
+        float kd = std::max(0.0f, dot(n_view, key));
+        float td = std::max(0.0f, dot(n_view, torch));
+        float bd = std::max(0.0f, dot(n_view, bounce));
+        float nv = dot(n_view, v);
+        V3 refl = {2.0f * nv * n_view.x - v.x, 2.0f * nv * n_view.y - v.y, 2.0f * nv * n_view.z - v.z};
+        float rk = std::max(0.0f, dot(refl, key)), rt = std::max(0.0f, dot(refl, torch));
+        float gleam = std::pow(rk, 5.0f) * 0.34f + std::pow(rk, 26.0f) * 0.80f + std::pow(rt, 9.0f) * 0.26f;
+        float depth = lerpf(0.72f, 1.16f, clampf(p_view.z * 0.5f + 0.5f, 0.0f, 1.0f)); // far side falls into shadow
+        float sh = clampf(((0.09f + 0.60f * kd * lit + 0.18f * td + 0.15f * bd) * cavity + gleam * cavity * lit) * depth, 0.0f, 1.5f);
+        Color col = (sh < 0.28f) ? lerp_col(gold_deep, gold_lo, sh / 0.28f)
+                  : (sh < 0.62f) ? lerp_col(gold_lo, gold_mid, (sh - 0.28f) / 0.34f)
+                                 : lerp_col(gold_mid, gold_hi, clampf((sh - 0.62f) / 0.45f, 0.0f, 1.0f));
+        return col + Color{1.0f, 0.95f, 0.82f} * (clampf(sh - 1.07f, 0.0f, 0.4f) * 0.9f);
     };
 
-    int x0 = std::max(0, int(cx - R - rim_thick - 2));
-    int x1 = std::min(cv.W - 1, int(cx + R + rim_thick + 2));
-    int y0 = std::max(0, int(cy - R - 2));
-    int y1 = std::min(cv.H - 1, int(cy + R + 2));
-    float eps = 0.045f;
-
-    for (int y = y0; y <= y1; ++y) {
-        float dy = (y + 0.5f - cy) / R;
-        if (std::fabs(dy) > 1.0f) continue;
-        float half_h = std::sqrt(1.0f - dy * dy);
-        for (int x = x0; x <= x1; ++x) {
-            float dx_raw = x + 0.5f - cx;
-            float face_x = dx_raw / rx;
-            float r2 = face_x * face_x + dy * dy;
+    // Traces one ray through the coin; false when it misses
+    auto trace = [&](float px, float py, Color& out) -> bool {
+        const V3 ray = norm({px, py, -CAM_D});
+        const V3 o = to_coin({0.0f, 0.0f, CAM_D}), d = to_coin(ray);
+        const float side = (o.z >= 0.0f) ? 1.0f : -1.0f; // the face turned to the camera
+        if (std::fabs(o.z) > HALF_T && d.z * side < -1e-5f) {
+            float s = (side * HALF_T - o.z) / d.z;
+            float hx = o.x + d.x * s, hy = o.y + d.y * s;
+            float r2 = hx * hx + hy * hy;
             if (r2 <= 1.0f) {
-                float h0 = coin_height(face_x, dy);
-                float hx = coin_height(face_x + eps, dy) - h0;
-                float hy = coin_height(face_x, dy + eps) - h0;
-                // Surface normal from finite-difference relief + metallic lighting
-                float nx = clampf(-hx * 1.45f + face_x * 0.25f, -0.95f, 0.95f);
-                float ny = clampf(-hy * 1.45f + dy * 0.25f, -0.95f, 0.95f);
-                float nz = std::sqrt(std::max(0.08f, 1.0f - clampf(nx * nx + ny * ny, 0.0f, 0.92f)));
-                // Overhead-left key light sweeping with spin
-                float lx = -0.45f * cs - 0.30f, ly = -0.60f, lz = 0.68f;
-                float ndotl = clampf(nx * lx + ny * ly + nz * lz, 0.0f, 1.3f);
-                float spec = std::pow(clampf(ndotl, 0.0f, 1.0f), 7.0f) * (0.45f + 0.55f * abs_cs);
-                float ao = clampf(0.55f + 0.45f * h0, 0.12f, 1.15f);
-                float shade = clampf((0.18f + 0.72f * ndotl) * ao + spec * 0.75f, 0.0f, 1.35f);
-
-                Color col;
-                if (shade < 0.28f)      col = lerp_col(gold_deep, gold_lo,  shade / 0.28f);
-                else if (shade < 0.66f) col = lerp_col(gold_lo,   gold_mid, (shade - 0.28f) / 0.38f);
-                else                    col = lerp_col(gold_mid,  gold_hi,  clampf((shade - 0.66f) / 0.58f, 0.0f, 1.0f));
-                cv.set_px(x, y, col);
-            } else if (std::fabs(dx_raw) <= rx * half_h + rim_thick) {
-                // Milled notched metallic gold coin edge
-                float rim_shade = 0.25f + 0.55f * std::fabs(std::cos(dy * 14.0f));
-                cv.set_px(x, y, lerp_col(gold_deep, gold_mid, rim_shade));
+                const CoinRelief& rel = (side > 0.0f) ? skull : sun;
+                // Walk the ray down into the carving, so near walls hide what lies behind them
+                const int STEPS = 7;
+                float inv = std::min(1.0f / std::fabs(d.z), 5.0f) * RELIEF / STEPS;
+                float u = hx, w = hy, lvl = 0.80f, h = rel.at(u * side, w);
+                for (int k = 0; k < STEPS && h < lvl; ++k) {
+                    float nu = u + d.x * inv, nw = w + d.y * inv;
+                    if (nu * nu + nw * nw > 0.985f) break;
+                    u = nu; w = nw; lvl -= 1.65f / STEPS;
+                    h = rel.at(u * side, w);
+                }
+                const float e = 0.022f;
+                float gx = (rel.at((u + e) * side, w) - rel.at((u - e) * side, w)) * 0.5f;
+                float gy = (rel.at(u * side, w + e) - rel.at(u * side, w - e)) * 0.5f;
+                float r = std::sqrt(u * u + w * w);
+                float bevel = smoothstep(0.93f, 1.0f, r) * 0.9f; // rounded outer lip
+                float lit = 1.0f; // shadow cast by the relief: walk from the hit toward the key light
+                if (key_c.z * side > 0.05f) {
+                    float su = key_c.x / std::fabs(key_c.z) * 0.075f, sw = key_c.y / std::fabs(key_c.z) * 0.075f;
+                    float sl = std::hypot(su, sw);
+                    if (sl > 0.22f) { su *= 0.22f / sl; sw *= 0.22f / sl; }
+                    for (int k = 1; k <= 4; ++k) {
+                        float q = k / 4.0f;
+                        float over = rel.at((u + su * q) * side, w + sw * q) - (h + 1.5f * q);
+                        lit = std::min(lit, 1.0f - clampf(over * 2.2f, 0.0f, 0.88f));
+                    }
+                }
+                V3 n = norm({-gx * 2.3f + u * (0.10f + bevel), -gy * 2.3f + w * (0.10f + bevel), side});
+                out = shade_hit(to_view(n), to_view({u, w, side * HALF_T}), ray, clampf(0.74f + 0.66f * h, 0.02f, 1.10f), lit);
+                return true;
             }
+        }
+        // Milled edge: only the part of the cylinder that faces the camera can be hit first
+        float a = d.x * d.x + d.y * d.y, b = o.x * d.x + o.y * d.y, c = o.x * o.x + o.y * o.y - 1.0f;
+        float disc = b * b - a * c;
+        if (disc < 0.0f || a < 1e-7f) return false;
+        float s = (-b - std::sqrt(disc)) / a;
+        float hz = o.z + d.z * s;
+        if (s <= 0.0f || std::fabs(hz) > HALF_T) return false;
+        float ex = o.x + d.x * s, ey = o.y + d.y * s;
+        float ang = std::atan2(ey, ex) * 36.0f;
+        float groove = std::cos(ang);
+        float tilt = 0.55f * std::sin(ang); // reeds lean alternately along the rim
+        float lip = smoothstep(0.62f, 1.0f, std::fabs(hz) / HALF_T) * 0.7f * ((hz > 0.0f) ? 1.0f : -1.0f);
+        V3 n = norm({ex - ey * tilt, ey + ex * tilt, lip});
+        out = shade_hit(to_view(n), to_view({ex, ey, hz}), ray, 0.66f + 0.30f * groove, 1.0f);
+        return true;
+    };
+
+    const float ext = R * 1.24f + 1.0f;
+    const int x0 = std::max(0, int(cx - ext)), x1 = std::min(cv.W - 1, int(cx + ext));
+    const int y0 = std::max(0, int(cy - ext)), y1 = std::min(cv.H - 1, int(cy + ext));
+    const int SS = 4; // 4x4 samples per pixel: antialiased silhouette, edge and carving
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            Color acc = {0.0f, 0.0f, 0.0f};
+            int hits = 0;
+            for (int j = 0; j < SS; ++j)
+                for (int i = 0; i < SS; ++i) {
+                    Color c;
+                    if (trace((x + (i + 0.5f) / SS - cx) / R, (y + (j + 0.5f) / SS - cy) / R, c)) { acc = acc + c; ++hits; }
+                }
+            if (hits) cv.blend_px(x, y, acc * (1.0f / hits), float(hits) / (SS * SS));
         }
     }
 }
