@@ -1289,8 +1289,10 @@ int main(int argc, char** argv) {
     float flash_white = 0.0f;
     std::array<float, 24> smooth_bands{};
     float smooth_bass = 0.0f;
-    ShipBuoyancy act1_pearl;
-    ShipBuoyancy act2_pearl;
+    ShipBuoyancy act12_pearl;
+    float wscroll_bg0 = 0.0f, wscroll_bg1 = 0.0f;
+    float wscroll_ship = 0.0f, wscroll_fg0 = 0.0f, wscroll_fg1 = 0.0f;
+    bool storm_drop_hit = false;
     ShipBuoyancy act4_pearl;
     ShipBuoyancy act4_dutch;
     ShipBuoyancy act5_pearl;
@@ -1380,200 +1382,256 @@ int main(int argc, char** argv) {
         std::string subtitle  = "";
 
         // =====================================================================
-        // ACT 1 (0.0 - 11.5s): MOONLIT OVERTURE & JACK'S ENCHANTED COMPASS
+        // ACT 1 -> ACT 2 (0.0 - 24.5s): CONTINUOUS CALM-TO-STORM CAMERA PUSH-IN
+        // Moonlit Overture & Compass -> Gathering Tempest -> Hoist the Colours!
         // =====================================================================
-        if (t < 11.5f) {
-            act_title = "ACT I : DEAD MEN TELL NO TALES";
-            float l_flash = lightning_at(0.50f);
-            float hor = H * 0.64f;
+        if (t < 24.5f) {
+            act_title = (t < 11.5f) ? "ACT I : DEAD MEN TELL NO TALES"
+                                    : "ACT II : HOIST THE COLOURS";
 
-            // Moonlit night sky
-            for (int y = 0; y < int(hor); ++y) {
-                float fy = float(y) / hor;
-                Color sky = lerp_col({0.015f, 0.025f, 0.075f}, {0.055f, 0.095f, 0.19f}, fy);
-                sky = sky + Color{0.35f, 0.48f, 0.65f} * (l_flash * 0.55f);
-                for (int x = 0; x < W; ++x) cv.set_px(x, y, sky);
-            }
-            // Twinkling stars
-            for (const auto& s : stars) {
-                int sx = int(s.x * W), sy = int(s.y * hor);
-                float tw = 0.5f + 0.5f * std::sin(t * 2.5f + s.ph);
-                cv.add_px(sx, sy, {0.80f, 0.88f, 1.0f}, s.b * tw * 0.85f);
-            }
-            // Colossal Full Moon with craters & halo
-            float mx = W * 0.74f, my = H * 0.24f, mr = 12.5f * sc;
-            cv.glow_circle(mx, my, mr * 3.8f, {0.42f, 0.58f, 0.85f}, 0.35f + smooth_bass * 0.15f);
-            cv.fill_circle(mx, my, mr, {0.93f, 0.95f, 1.0f}, 0.98f);
-            cv.fill_circle(mx - mr*0.25f, my - mr*0.18f, mr*0.28f, {0.76f, 0.80f, 0.88f}, 0.45f);
-            cv.fill_circle(mx + mr*0.30f, my + mr*0.22f, mr*0.20f, {0.76f, 0.80f, 0.88f}, 0.40f);
+            // Continuous calm-to-storm envelopes synced to the orchestral buildup (7.2s-11.5s) & drop (11.48s)
+            float storm      = smoothstep(7.2f, 12.6f, t);
+            float cloud_cov  = smoothstep(6.4f, 11.8f, t);
+            float moon_vis   = 1.0f - smoothstep(8.0f, 12.2f, t);
+            float star_vis   = 1.0f - smoothstep(6.6f, 11.0f, t);
+            float rain_int   = smoothstep(8.2f, 12.4f, t);
+            float fg_rise    = smoothstep(7.8f, 12.4f, t);
+            float detail_b   = smoothstep(7.6f, 11.9f, t);
 
-            if (l_flash > 0.05f) {
-                draw_lightning(cv, W*0.22f, 0, W*0.17f, hor, 101u, l_flash);
-            }
-
-            // Shimmering midnight ocean with moon reflection path
-            for (int y = int(hor); y < H; ++y) {
-                float fy = (y - hor) / std::max(1.0f, H - hor);
-                for (int x = 0; x < W; ++x) {
-                    float wv = std::sin(x * 0.09f + t * 2.2f + fy * 16.0f) * std::cos(x * 0.04f - t * 1.4f);
-                    Color sea = lerp_col({0.02f, 0.05f, 0.11f}, {0.01f, 0.025f, 0.06f}, fy);
-                    float ref_dx = (x - mx) / (mr * (1.2f + fy * 3.6f));
-                    float moon_ref = std::exp(-ref_dx * ref_dx * 2.4f) * (0.45f + 0.55f * std::max(0.0f, wv));
-                    sea = sea + Color{0.62f, 0.76f, 0.96f} * (moon_ref * (0.65f - fy*0.25f))
-                              + Color{0.25f, 0.38f, 0.55f} * (l_flash * 0.45f);
-                    cv.set_px(x, y, sea);
-                }
-            }
-
-            // Distant silhouette of the Black Pearl gliding on slow midnight swells
-            float ship_sc = lerpf(0.42f, 0.88f, smoothstep(6.5f, 11.4f, t)) * sc;
-            float ship_base_x = lerpf(W * 0.24f, W * 0.46f, smoothstep(0.0f, 11.4f, t));
-            act1_pearl.update(ship_base_x, sc, ship_sc, 1.0f, t, dt,
-                              hor + 4.0f * sc, 1.8f * sc, 16.0f, 0.4f,
-                              1.0f, 7.0f, 3.8f, 6.0f, 3.0f, 0.80f, 0.11f, 6.0f, 0.30f);
-            draw_galleon(cv, ship_base_x + act1_pearl.surge_x * sc, act1_pearl.y, ship_sc,
-                         act1_pearl.pitch, 1.0f, SHIP_SILHOUETTE, t, l_flash);
-
-            // 3D Enchanted Golden Compass rising in center
-            float comp_a = smoothstep(1.2f, 2.8f, t) * (1.0f - smoothstep(8.2f, 10.2f, t));
-            float comp_r = (17.2f + 0.45f * std::sin(t * 1.8f)) * sc * (0.86f + 0.14f * smoothstep(1.2f, 3.0f, t));
-            draw_3d_compass(cv, W * 0.50f, H * 0.47f, comp_r, t, comp_a);
-
-            // Golden compass sparkles during magic shimmer (4.2s - 7.5s)
-            if (t > 3.8f && t < 8.5f && rng.frand() < 0.7f) {
-                float a = rng.range(0, 2*PI), d = rng.range(0.5f, 1.3f) * comp_r;
-                ps.spawn(W*0.5f + std::cos(a)*d, H*0.47f + std::sin(a)*d,
-                         rng.range(-8, 8), rng.range(-14, -3), rng.range(0.6f, 1.3f), 1.0f,
-                         {1.0f, 0.85f, 0.30f}, true, 0.0f);
-            }
-
-            // Cinematic Golden Title Overlay
-            float tit_a = smoothstep(2.0f, 3.3f, t) * (1.0f - smoothstep(6.8f, 8.2f, t));
-            int t_sc = std::max(1, int(std::round(W / 115.0f)));
-            draw_text_centered(cv, "PIRATES OF THE CARIBBEAN", H * 0.16f, t_sc,
-                               {1.0f, 0.94f, 0.55f}, {0.85f, 0.48f, 0.08f}, tit_a);
-            draw_text_centered(cv, "DEAD MEN TELL NO TALES", H * 0.84f, std::max(1, t_sc - (t_sc>1?1:0)),
-                               {0.80f, 0.90f, 1.0f}, {0.42f, 0.58f, 0.82f}, smoothstep(3.5f, 4.8f, t) * (1.0f - smoothstep(9.0f, 10.6f, t)));
-
-            if (t > 11.30f) flash_white = std::max(flash_white, (t - 11.30f) * 4.5f);
-        }
-
-        // =====================================================================
-        // ACT 2 (11.5 - 24.5s): HOIST THE COLOURS — THE BLACK PEARL IN A STORM
-        // =====================================================================
-        else if (t < 24.5f) {
-            act_title = "ACT II : HOIST THE COLOURS";
+            // Lightning synced to distant intro thunder (0.5s), cymbal storm-break (11.48s), and storm claps
+            float l0 = lightning_at(0.50f);
+            float ld = lightning_at(11.48f);
             float l1 = lightning_at(14.0f), l2 = lightning_at(18.5f), l3 = lightning_at(22.2f);
-            float l_flash = std::max({l1, l2, l3});
-            if (l_flash > 0.72f) shake = std::max(shake, 1.8f);
+            float l_flash = std::max({l0, ld, l1, l2, l3});
+            if (ld > 0.75f || l1 > 0.72f || l2 > 0.72f || l3 > 0.72f) {
+                shake = std::max(shake, 1.85f);
+            }
+            if (!storm_drop_hit && t >= 11.48f) {
+                storm_drop_hit = true;
+                shake = std::max(shake, 2.3f);
+                flash_white = std::max(flash_white, 0.28f);
+                act12_pearl.kick(3.5f, -2.0f * sc, -0.18f);
+            }
 
-            float hor = H * 0.54f;
-            // Dramatic swirling storm clouds
-            for (int y = 0; y < int(hor + 8); ++y) {
+            // Smoothly shifting camera horizon (wide moonlit sky -> dramatic low-angle storm horizon)
+            float hor = lerpf(H * 0.64f, H * 0.54f, smoothstep(6.6f, 12.2f, t));
+
+            // Phase-integrated wave scroll accumulators (accelerating wave speed never jumps phase!)
+            wscroll_bg0  += lerpf(10.0f, 22.0f, storm) * dt;
+            wscroll_bg1  += lerpf(13.0f, 31.0f, storm) * dt;
+            wscroll_ship += lerpf(15.0f, 36.0f, storm) * dt;
+            wscroll_fg0  += lerpf(18.0f, 38.0f, storm) * dt;
+            wscroll_fg1  += lerpf(24.0f, 50.0f, storm) * dt;
+
+            // 1) Sky: Moonlit midnight gradient smoothly consumed by swirling storm clouds
+            int sky_bot = std::min(H, int(hor + 10));
+            for (int y = 0; y < sky_bot; ++y) {
                 float fy = float(y) / std::max(1.0f, hor);
+                Color calm_sky = lerp_col({0.015f, 0.025f, 0.075f}, {0.055f, 0.095f, 0.19f}, clampf(fy, 0.0f, 1.0f));
                 for (int x = 0; x < W; ++x) {
-                    float c1 = std::sin(x * 0.045f + t * 0.8f) * std::cos(y * 0.09f - t * 0.4f);
-                    float c2 = std::sin(x * 0.11f - t * 1.4f + y * 0.05f) * 0.5f;
-                    float cloud = clampf(0.5f + 0.35f * (c1 + c2), 0.0f, 1.0f);
-                    Color sky = lerp_col({0.02f, 0.03f, 0.06f}, {0.08f, 0.12f, 0.19f}, cloud * (0.4f + 0.6f * fy));
-                    sky = sky + Color{0.48f, 0.64f, 0.92f} * (l_flash * (0.35f + 0.45f * cloud));
+                    Color sky = calm_sky;
+                    float cloud = 0.0f;
+                    if (cloud_cov > 0.005f) {
+                        // Clouds sweep in from the left/top as the tempest approaches
+                        float front = smoothstep(-0.25f, 0.85f, cloud_cov * 1.35f - (float(x) / std::max(1, W)) * 0.45f);
+                        float c1 = std::sin(x * 0.045f + t * 0.8f) * std::cos(y * 0.09f - t * 0.4f);
+                        float c2 = std::sin(x * 0.11f - t * 1.4f + y * 0.05f) * 0.5f;
+                        cloud = clampf(0.5f + 0.35f * (c1 + c2), 0.0f, 1.0f);
+                        Color storm_sky = lerp_col({0.02f, 0.03f, 0.06f}, {0.08f, 0.12f, 0.19f}, cloud * (0.4f + 0.6f * clampf(fy, 0.0f, 1.0f)));
+                        sky = lerp_col(sky, storm_sky, front * cloud_cov);
+                    }
+                    Color flash_tint = lerp_col({0.35f, 0.48f, 0.65f}, {0.48f, 0.64f, 0.92f}, storm);
+                    float flash_w = lerpf(0.55f, 0.35f + 0.45f * cloud, storm);
+                    sky = sky + flash_tint * (l_flash * flash_w);
                     cv.set_px(x, y, sky);
                 }
             }
 
-            // Lightning Bolts!
+            // 2) Twinkling stars fading as clouds thicken
+            if (star_vis > 0.01f) {
+                for (const auto& s : stars) {
+                    int sx = int(s.x * W), sy = int(s.y * hor);
+                    float tw = 0.5f + 0.5f * std::sin(t * 2.5f + s.ph);
+                    cv.add_px(sx, sy, {0.80f, 0.88f, 1.0f}, s.b * tw * 0.85f * star_vis);
+                }
+            }
+
+            // 3) Colossal Full Moon with craters & halo, gradually veiled by rolling storm front
+            float mx = W * 0.74f, my = lerpf(H * 0.24f, H * 0.17f, storm), mr = 12.5f * sc;
+            if (moon_vis > 0.01f) {
+                cv.glow_circle(mx, my, mr * 3.8f, {0.42f, 0.58f, 0.85f}, (0.35f + smooth_bass * 0.15f) * moon_vis);
+                cv.fill_circle(mx, my, mr, {0.93f, 0.95f, 1.0f}, 0.98f * moon_vis);
+                cv.fill_circle(mx - mr*0.25f, my - mr*0.18f, mr*0.28f, {0.76f, 0.80f, 0.88f}, 0.45f * moon_vis);
+                cv.fill_circle(mx + mr*0.30f, my + mr*0.22f, mr*0.20f, {0.76f, 0.80f, 0.88f}, 0.40f * moon_vis);
+            }
+
+            // 4) Lightning Bolts!
+            if (l0 > 0.05f) draw_lightning(cv, W*0.22f, 0, W*0.17f, hor,     101u, l0);
+            if (ld > 0.05f) draw_lightning(cv, W*0.66f, 0, W*0.61f, hor + 6, 199u, ld);
             if (l1 > 0.05f) draw_lightning(cv, W*0.78f, 0, W*0.72f, hor + 5, 201u, l1);
             if (l2 > 0.05f) draw_lightning(cv, W*0.24f, 0, W*0.30f, hor + 4, 202u, l2);
             if (l3 > 0.05f) draw_lightning(cv, W*0.58f, 0, W*0.52f, hor + 6, 203u, l3);
 
-            // Far & mid-background rolling storm ocean layers
-            for (int bg_l = 0; bg_l < 2; ++bg_l) {
-                float by  = hor + (bg_l == 0 ? 0.0f : 6.0f * sc);
-                float amp = (bg_l == 0 ? 3.2f : 4.8f) * sc;
-                float spd = (bg_l == 0 ? 22.0f : 31.0f);
-                float ph  = (bg_l == 0 ? 0.0f : 2.1f);
+            // 5) Base Midnight Ocean + Moon Reflection (smoothly transitions under rising storm swells)
+            for (int y = std::max(0, int(hor)); y < H; ++y) {
+                float fy = (y - hor) / std::max(1.0f, H - hor);
                 for (int x = 0; x < W; ++x) {
-                    int wy = int(storm_swell(float(x), sc, t, by, amp, spd, ph));
-                    for (int y = std::max(0, wy); y < H; ++y) {
-                        float d = (y - wy) / std::max(1.0f, float(H - wy));
-                        Color wc = (bg_l == 0)
-                            ? lerp_col({0.035f, 0.12f, 0.19f}, {0.01f, 0.04f, 0.08f}, d)
-                            : lerp_col({0.03f, 0.145f, 0.22f}, {0.01f, 0.04f, 0.085f}, d);
-                        wc = wc + Color{0.25f, 0.40f, 0.58f} * (l_flash * 0.5f);
-                        if (y - wy < 2 && std::sin(float(x) / sc * 0.14f + t * 2.6f + bg_l) > 0.1f) {
-                            wc = lerp_col(wc, {0.68f, 0.84f, 0.94f}, bg_l == 0 ? 0.35f : 0.52f);
+                    Color sea = lerp_col({0.02f, 0.05f, 0.11f}, {0.01f, 0.025f, 0.06f}, fy);
+                    if (moon_vis > 0.01f) {
+                        float wv = std::sin(x * 0.09f + t * 2.2f + fy * 16.0f) * std::cos(x * 0.04f - t * 1.4f);
+                        float ref_dx = (x - mx) / (mr * (1.2f + fy * 3.6f));
+                        float moon_ref = std::exp(-ref_dx * ref_dx * 2.4f) * (0.45f + 0.55f * std::max(0.0f, wv));
+                        sea = sea + Color{0.62f, 0.76f, 0.96f} * (moon_ref * (0.65f - fy * 0.25f) * moon_vis);
+                    }
+                    sea = sea + Color{0.25f, 0.38f, 0.55f} * (l_flash * 0.45f);
+                    cv.set_px(x, y, sea);
+                }
+            }
+
+            // 6) Far & Mid-Background Rolling Storm Ocean Layers (swell smoothly out of calm sea)
+            if (storm > 0.01f) {
+                for (int bg_l = 0; bg_l < 2; ++bg_l) {
+                    float by     = hor + lerpf(bg_l == 0 ? 4.0f : 11.0f, bg_l == 0 ? 0.0f : 6.0f, storm) * sc;
+                    float amp    = lerpf(0.5f, bg_l == 0 ? 3.2f : 4.8f, storm) * sc;
+                    float scroll = (bg_l == 0) ? wscroll_bg0 : wscroll_bg1;
+                    float ph     = (bg_l == 0 ? 0.0f : 2.1f);
+                    float layer_a = smoothstep(0.05f, 0.55f, storm);
+                    for (int x = 0; x < W; ++x) {
+                        int wy = int(storm_swell_scroll(float(x), sc, scroll, by, amp, ph, storm));
+                        for (int y = std::max(0, wy); y < H; ++y) {
+                            float d = (y - wy) / std::max(1.0f, float(H - wy));
+                            Color wc = (bg_l == 0)
+                                ? lerp_col({0.035f, 0.12f, 0.19f}, {0.01f, 0.04f, 0.08f}, d)
+                                : lerp_col({0.03f, 0.145f, 0.22f}, {0.01f, 0.04f, 0.085f}, d);
+                            wc = wc + Color{0.25f, 0.40f, 0.58f} * (l_flash * 0.5f);
+                            if (y - wy < 2 && std::sin(float(x) / sc * 0.14f + t * 2.6f + bg_l) > 0.1f) {
+                                wc = lerp_col(wc, {0.68f, 0.84f, 0.94f}, (bg_l == 0 ? 0.35f : 0.52f) * storm);
+                            }
+                            if (layer_a >= 0.99f) cv.set_px(x, y, wc);
+                            else cv.blend_px(x, y, wc, layer_a);
                         }
-                        cv.set_px(x, y, wc);
                     }
                 }
             }
 
-            // Hero Black Pearl with damped buoyancy physics (weighty heave, rotational inertia & wave-slope surge)
-            float pearl_sc = 1.48f * sc;
-            float base_ship_x = W * (0.44f + 0.07f * smoothstep(11.5f, 24.5f, t));
-            float wy_bow = hor + 10.5f * sc;
-            act2_pearl.update(base_ship_x, sc, pearl_sc, 1.0f, t, dt,
-                              hor + 10.5f * sc, 5.4f * sc, 36.0f, 0.8f,
-                              2.2f, 11.0f, 4.4f, 8.5f, 3.4f, 0.95f, 0.25f, 14.0f, 1.0f, &wy_bow);
+            // 7) The Black Pearl: ONE continuous camera push-in & buoyancy physics across calm -> storm!
+            // Smooth scale ramp: 0.42 (far mist) -> 0.52 (t=6.2s) -> 1.48 (full hero storm scale by t=12.6s)
+            float early_approach = smoothstep(0.0f, 6.8f, t);
+            float epic_push      = smoothstep(6.2f, 12.6f, t);
+            float pearl_sc       = (0.42f + 0.10f * early_approach + 0.96f * epic_push) * sc;
+            float base_ship_x    = W * (0.24f + 0.20f * smoothstep(0.0f, 11.5f, t)
+                                              + 0.07f * smoothstep(11.5f, 24.5f, t));
 
-            float ship_x = base_ship_x + act2_pearl.surge_x * sc + shx;
-            float ship_y = act2_pearl.y + shy;
-            float pitch  = act2_pearl.pitch;
+            float ship_wave_y   = hor + lerpf(4.0f, 10.5f, storm) * sc;
+            float ship_wave_amp = lerpf(1.3f, 5.4f, storm) * sc;
+            float wy_bow        = ship_wave_y;
+            act12_pearl.update_scroll(
+                base_ship_x, sc, pearl_sc, 1.0f, wscroll_ship, dt,
+                ship_wave_y, ship_wave_amp, 0.8f,
+                lerpf(1.0f, 2.2f, storm),
+                lerpf(7.0f, 11.0f, storm), lerpf(3.8f, 4.4f, storm),
+                lerpf(6.0f,  8.5f, storm), lerpf(3.0f, 3.4f, storm),
+                lerpf(0.80f, 0.95f, storm), lerpf(0.11f, 0.25f, storm),
+                lerpf(6.0f, 14.0f, storm), lerpf(0.25f, 1.0f, storm),
+                &wy_bow
+            );
 
-            draw_galleon(cv, ship_x, ship_y, pearl_sc, pitch, 1.0f, SHIP_PEARL, t, l_flash);
+            float ship_x = base_ship_x + act12_pearl.surge_x * sc + shx * storm;
+            float ship_y = act12_pearl.y + shy * storm;
+            float pitch  = act12_pearl.pitch;
 
-            // Reactive bow-slam spray: erupts dramatically when the prow plunges into an oncoming crest!
-            float bow_x  = ship_x + std::cos(pitch) * 23.0f * pearl_sc;
-            float bow_y  = ship_y + std::sin(pitch) * 23.0f * pearl_sc + 1.5f * pearl_sc;
-            float bow_vy = act2_pearl.vy + 23.0f * pearl_sc * act2_pearl.vpitch;
-            bool slamming = (bow_vy > 6.0f * sc && bow_y > wy_bow - 5.0f * sc);
-            int spray_n = slamming ? 4 : (rng.frand() < 0.30f ? 1 : 0);
-            for (int sp = 0; sp < spray_n; ++sp) {
-                float pwr = slamming ? 1.35f : 0.72f;
-                ps.spawn(bow_x + rng.range(-3.0f, 3.0f) * sc, bow_y,
-                         rng.range(-34.0f, 10.0f) * pwr, rng.range(-44.0f, -14.0f) * pwr,
-                         rng.range(0.35f, 0.90f), rng.range(0.85f, 1.75f),
-                         lerp_col({0.72f, 0.88f, 0.96f}, {0.95f, 0.98f, 1.0f}, slamming ? 0.65f : 0.25f),
-                         false, 68.0f);
+            draw_galleon(cv, ship_x, ship_y, pearl_sc, pitch, 1.0f, SHIP_PEARL, t, l_flash, detail_b);
+
+            // Reactive bow-slam spray awakens seamlessly as the storm swells rise!
+            if (storm > 0.25f) {
+                float bow_x  = ship_x + std::cos(pitch) * 23.0f * pearl_sc;
+                float bow_y  = ship_y + std::sin(pitch) * 23.0f * pearl_sc + 1.5f * pearl_sc;
+                float bow_vy = act12_pearl.vy + 23.0f * pearl_sc * act12_pearl.vpitch;
+                bool slamming = (bow_vy > 6.0f * sc && bow_y > wy_bow - 5.0f * sc);
+                int spray_n = slamming ? std::max(1, int(std::round(4.0f * storm)))
+                                       : (rng.frand() < 0.30f * storm ? 1 : 0);
+                for (int sp = 0; sp < spray_n; ++sp) {
+                    float pwr = (slamming ? 1.35f : 0.72f) * (0.55f + 0.45f * storm);
+                    ps.spawn(bow_x + rng.range(-3.0f, 3.0f) * sc, bow_y,
+                             rng.range(-34.0f, 10.0f) * pwr, rng.range(-44.0f, -14.0f) * pwr,
+                             rng.range(0.35f, 0.90f), rng.range(0.85f, 1.75f),
+                             lerp_col({0.72f, 0.88f, 0.96f}, {0.95f, 0.98f, 1.0f}, slamming ? 0.65f : 0.25f),
+                             false, 68.0f);
+                }
             }
 
-            // Foreground crashing dark emerald-indigo storm waves overlapping hull bottom!
-            for (int layer = 0; layer < 2; ++layer) {
-                float by  = hor + (12.8f + layer * 10.5f) * sc;
-                float amp = (5.6f + layer * 2.4f) * sc;
-                float spd = (layer == 0 ? 38.0f : 50.0f);
-                float ph  = (layer == 0 ? 0.8f : 3.4f);
-                for (int x = 0; x < W; ++x) {
-                    float yf = storm_swell(float(x), sc, t, by, amp, spd, ph) + shy;
-                    int wy = int(yf);
-                    for (int y = std::max(0, wy); y < H; ++y) {
-                        float depth = (y - wy) / std::max(1.0f, float(H - wy));
-                        Color col = (layer == 0)
-                            ? lerp_col({0.03f, 0.16f, 0.24f}, {0.01f, 0.05f, 0.10f}, depth)
-                            : lerp_col({0.02f, 0.11f, 0.18f}, {0.005f, 0.02f, 0.05f}, depth);
-                        col = col + Color{0.25f, 0.42f, 0.58f} * (l_flash * 0.5f);
-                        // Whitecap foam concentrated along upper crests
-                        if (y - wy <= 1 && (yf < by - amp * 0.15f || std::sin(float(x)/sc * 0.16f + t * 3.0f) > 0.35f)) {
-                            col = lerp_col(col, {0.82f, 0.92f, 0.98f}, 0.72f);
+            // 8) Foreground Crashing Storm Waves rising smoothly from below the frame to engulf the hull waterline!
+            if (fg_rise > 0.005f) {
+                for (int layer = 0; layer < 2; ++layer) {
+                    float target_by = hor + (12.8f + layer * 10.5f) * sc;
+                    float start_by  = float(H) + (8.0f + layer * 10.0f) * sc;
+                    float by     = lerpf(start_by, target_by, fg_rise);
+                    float amp    = lerpf(1.8f, 5.6f + layer * 2.4f, fg_rise) * sc;
+                    float scroll = (layer == 0) ? wscroll_fg0 : wscroll_fg1;
+                    float ph     = (layer == 0 ? 0.8f : 3.4f);
+                    for (int x = 0; x < W; ++x) {
+                        float yf = storm_swell_scroll(float(x), sc, scroll, by, amp, ph, storm) + shy * storm;
+                        int wy = int(yf);
+                        if (wy >= H) continue;
+                        for (int y = std::max(0, wy); y < H; ++y) {
+                            float depth = (y - wy) / std::max(1.0f, float(H - wy));
+                            Color col = (layer == 0)
+                                ? lerp_col({0.03f, 0.16f, 0.24f}, {0.01f, 0.05f, 0.10f}, depth)
+                                : lerp_col({0.02f, 0.11f, 0.18f}, {0.005f, 0.02f, 0.05f}, depth);
+                            col = col + Color{0.25f, 0.42f, 0.58f} * (l_flash * 0.5f);
+                            if (y - wy <= 1 && (yf < by - amp * 0.15f || std::sin(float(x)/sc * 0.16f + t * 3.0f) > 0.35f)) {
+                                col = lerp_col(col, {0.82f, 0.92f, 0.98f}, 0.72f * fg_rise);
+                            }
+                            cv.set_px(x, y, col);
                         }
-                        cv.set_px(x, y, col);
                     }
                 }
             }
 
-            // Driving diagonal storm rain!
-            for (int r = 0; r < 95; ++r) {
-                float rx = std::fmod(rng.frand() * W * 1.4f - t * 65.0f + W * 10.0f, float(W));
-                float ry = std::fmod(rng.frand() * H + t * 145.0f, float(H));
-                cv.draw_thick_line(rx, ry, rx - 2.2f, ry + 4.8f, 0.7f, {0.60f, 0.76f, 0.92f}, 0.36f + l_flash*0.3f, true);
+            // 9) Driving Diagonal Storm Rain building seamlessly from first drizzle to torrential gale!
+            int rain_count = int(std::round(95.0f * rain_int));
+            if (rain_count > 0) {
+                float wind_dx = lerpf(0.9f, 2.2f, rain_int);
+                float drop_a  = (0.36f * rain_int) + l_flash * 0.3f * rain_int;
+                for (int r = 0; r < rain_count; ++r) {
+                    float rx = std::fmod(rng.frand() * W * 1.4f - t * 65.0f + W * 10.0f, float(W));
+                    float ry = std::fmod(rng.frand() * H + t * 145.0f, float(H));
+                    cv.draw_thick_line(rx, ry, rx - wind_dx, ry + 4.8f, 0.7f, {0.60f, 0.76f, 0.92f}, drop_a, true);
+                }
             }
 
-            float cap_a = smoothstep(12.2f, 13.4f, t) * (1.0f - smoothstep(16.8f, 18.0f, t));
-            draw_text_centered(cv, "HOIST THE COLOURS!", H * 0.13f, std::max(1, int(std::round(W / 120.0f))),
-                               {1.0f, 0.90f, 0.45f}, {0.88f, 0.42f, 0.10f}, cap_a);
-            float q_a = smoothstep(18.8f, 19.8f, t) * (1.0f - smoothstep(23.2f, 24.2f, t));
-            draw_text_centered(cv, "DRINK UP ME HEARTIES, YO HO!", H * 0.13f, std::max(1, int(std::round(W / 160.0f))),
-                               {0.85f, 0.95f, 1.0f}, {0.45f, 0.72f, 0.95f}, q_a);
+            // 10) Act I Enchanted Golden Compass (gracefully clears stage right as the Pearl surges forward!)
+            if (t < 10.2f) {
+                float comp_a = smoothstep(1.2f, 2.8f, t) * (1.0f - smoothstep(7.8f, 9.6f, t));
+                float comp_r = (17.2f + 0.45f * std::sin(t * 1.8f)) * sc * (0.86f + 0.14f * smoothstep(1.2f, 3.0f, t));
+                if (comp_a > 0.01f) {
+                    draw_3d_compass(cv, W * 0.50f, H * 0.47f, comp_r, t, comp_a);
+                }
+                if (t > 3.8f && t < 8.5f && rng.frand() < 0.7f) {
+                    float a = rng.range(0, 2*PI), d = rng.range(0.5f, 1.3f) * comp_r;
+                    ps.spawn(W*0.5f + std::cos(a)*d, H*0.47f + std::sin(a)*d,
+                             rng.range(-8, 8), rng.range(-14, -3), rng.range(0.6f, 1.3f), 1.0f,
+                             {1.0f, 0.85f, 0.30f}, true, 0.0f);
+                }
+            }
+
+            // 11) Act I & Act II Cinematic Title Overlays
+            if (t < 10.8f) {
+                float tit_a = smoothstep(2.0f, 3.3f, t) * (1.0f - smoothstep(6.8f, 8.2f, t));
+                int t_sc = std::max(1, int(std::round(W / 115.0f)));
+                draw_text_centered(cv, "PIRATES OF THE CARIBBEAN", H * 0.16f, t_sc,
+                                   {1.0f, 0.94f, 0.55f}, {0.85f, 0.48f, 0.08f}, tit_a);
+                draw_text_centered(cv, "DEAD MEN TELL NO TALES", H * 0.84f, std::max(1, t_sc - (t_sc>1?1:0)),
+                                   {0.80f, 0.90f, 1.0f}, {0.42f, 0.58f, 0.82f}, smoothstep(3.5f, 4.8f, t) * (1.0f - smoothstep(8.8f, 10.3f, t)));
+            }
+            if (t > 11.8f) {
+                float cap_a = smoothstep(12.0f, 13.2f, t) * (1.0f - smoothstep(16.8f, 18.0f, t));
+                draw_text_centered(cv, "HOIST THE COLOURS!", H * 0.13f, std::max(1, int(std::round(W / 120.0f))),
+                                   {1.0f, 0.90f, 0.45f}, {0.88f, 0.42f, 0.10f}, cap_a);
+                float q_a = smoothstep(18.8f, 19.8f, t) * (1.0f - smoothstep(23.2f, 24.2f, t));
+                draw_text_centered(cv, "DRINK UP ME HEARTIES, YO HO!", H * 0.13f, std::max(1, int(std::round(W / 160.0f))),
+                                   {0.85f, 0.95f, 1.0f}, {0.45f, 0.72f, 0.95f}, q_a);
+            }
         }
 
         // =====================================================================
