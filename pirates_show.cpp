@@ -1484,14 +1484,16 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
             float ds = skull_sdf(lx, ly);
             if (ds > aa_px + 1.35f) continue;
 
-            // Soft dark contour shadow behind skull for strong separation over bright cave rays / stars
-            if (ds > aa_px) {
-                float sh_a = clampf(1.0f - (ds - aa_px) / 1.35f, 0.0f, 1.0f);
-                cv.blend_px(x, y, {0.01f, 0.01f, 0.025f}, sh_a * 0.56f * alpha);
-                continue;
-            }
-
+            // Continuous C0-smooth contour shadow fading monotonically across the AA edge
+            // (eliminates the ds == aa_px discontinuity that flickered bright cutlass pixels by 0.44x!)
             float cov = 1.0f - smoothstep(-aa_px, aa_px, ds);
+            float sh_outer = 1.0f - smoothstep(0.0f, 1.55f, ds);
+            float sh_eff = sh_outer * (1.0f - cov) * 0.52f * alpha;
+            if (sh_eff > 0.001f) {
+                cv.blend_px(x, y, {0.01f, 0.01f, 0.025f}, sh_eff);
+            }
+            if (ds > aa_px) continue;
+
             float px_a = cov * alpha;
             float ax = std::fabs(lx);
 
