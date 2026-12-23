@@ -244,6 +244,41 @@ struct Canvas {
             }
         }
     }
+
+    // Antialiased polygon for shapes that move or scale by fractions of a pixel: 8 sub-scanlines per row,
+    // each with exact horizontal coverage. Polygons that share an edge show a faint seam with it.
+    void fill_poly_aa(const std::vector<std::pair<float,float>>& pts, const Color& c, float alpha = 1.0f) {
+        if (pts.size() < 3) return;
+        float minx = pts[0].first, maxx = minx, miny = pts[0].second, maxy = miny;
+        for (auto& p : pts) {
+            minx = std::min(minx, p.first);  maxx = std::max(maxx, p.first);
+            miny = std::min(miny, p.second); maxy = std::max(maxy, p.second);
+        }
+        const int ix0 = std::max(0, int(std::floor(minx))), ix1 = std::min(W - 1, int(std::floor(maxx)));
+        const int iy0 = std::max(0, int(std::floor(miny))), iy1 = std::min(H - 1, int(std::floor(maxy)));
+        if (ix0 > ix1) return;
+        const int SUB = 8;
+        std::vector<float> nodes, cov(size_t(ix1 - ix0 + 1));
+        for (int y = iy0; y <= iy1; ++y) {
+            std::fill(cov.begin(), cov.end(), 0.0f);
+            for (int k = 0; k < SUB; ++k) {
+                float fy = y + (k + 0.5f) / SUB;
+                nodes.clear();
+                for (size_t i = 0, j = pts.size() - 1; i < pts.size(); j = i++) {
+                    float yi = pts[i].second, yj = pts[j].second;
+                    if ((yi < fy) != (yj < fy))
+                        nodes.push_back(pts[i].first + (fy - yi) / (yj - yi) * (pts[j].first - pts[i].first));
+                }
+                std::sort(nodes.begin(), nodes.end());
+                for (size_t n = 0; n + 1 < nodes.size(); n += 2) {
+                    float a = std::max(nodes[n], float(ix0)), b = std::min(nodes[n + 1], float(ix1 + 1));
+                    for (int x = int(a); x <= ix1 && float(x) < b; ++x)
+                        cov[size_t(x - ix0)] += std::max(0.0f, std::min(b, x + 1.0f) - std::max(a, float(x))) / SUB;
+                }
+            }
+            for (int x = ix0; x <= ix1; ++x) blend_px(x, y, c, alpha * std::min(1.0f, cov[size_t(x - ix0)]));
+        }
+    }
 };
 
 // 5x7 crisp bitmap font
@@ -1459,7 +1494,8 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
         };
 
         // Per-pixel SDF anti-aliased forged cutlass blade (zero polygon aliasing/flicker!)
-        float glint_u = -18.0f + std::fmod(t * 20.0f + (side > 0 ? 18.0f : 0.0f), 46.0f);
+        // The glint enters before the hilt and leaves past the tip, so it is dark when its sweep restarts
+        float glint_u = -41.0f + std::fmod(t * 28.0f + (side > 0 ? 43.0f : 0.0f), 86.0f);
         const float b_aa = std::max(0.75f / std::max(0.5f, sc), 0.22f);
         float bcx = cx, bcy = cy + 4.4f * sc;
         int bx0 = std::max(0, int(cx - 28.0f * sc));
@@ -1529,7 +1565,7 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
             pt(-22.0f, -4.8f), pt(-20.4f, -2.4f), pt(-20.0f, 0.0f),
             pt(-20.4f,  2.6f), pt(-22.0f,  5.0f), pt(-23.6f, 2.8f), pt(-23.5f, -2.8f)
         };
-        cv.fill_poly(cup, brass_lo, 0.96f);
+        cv.fill_poly_aa(cup, brass_lo, 0.96f);
         cv.draw_thick_line(g_top.first, g_top.second, g_mid.first, g_mid.second, 1.45f * sc, brass_hi, 1.0f);
         cv.draw_thick_line(g_mid.first, g_mid.second, g_bot.first, g_bot.second, 1.50f * sc, brass_hi, 1.0f);
         cv.draw_thick_line(g_bot.first, g_bot.second, k_mid.first, k_mid.second, 1.05f * sc, brass_lo, 1.0f);
@@ -1566,8 +1602,8 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
             wp(22.5f, -7.6f + fl2 * 0.65f), wp(19.6f, -5.6f + fl2 * 0.5f),
             wp(15.6f, -7.5f + fl1 * 0.3f), wp(10.8f, -6.8f)
         };
-        cv.fill_poly(tail_back,  band_deep, 0.94f);
-        cv.fill_poly(tail_front, band_mid,  0.96f);
+        cv.fill_poly_aa(tail_back,  band_deep, 0.94f);
+        cv.fill_poly_aa(tail_front, band_mid,  0.96f);
         auto ts0 = wp(12.2f, -8.8f), ts1 = wp(20.6f, -7.1f + fl2 * 0.55f);
         cv.draw_thick_line(ts0.first, ts0.second, ts1.first, ts1.second, 0.72f * sc, band_hi, 0.75f);
         auto kn = wp(11.4f, -8.2f);
@@ -1706,8 +1742,8 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
             float dn = nose_sdf(lx, ly);
             ao *= clampf(0.50f + 0.50f * smoothstep(0.0f, 1.45f, de), 0.36f, 1.0f);
             ao *= clampf(0.58f + 0.42f * smoothstep(0.0f, 1.15f, dn), 0.44f, 1.0f);
-            if (ly >= band_bot && ly < band_bot + 2.1f) {
-                ao *= lerpf(0.45f, 1.0f, (ly - band_bot) / 2.1f);
+            if (ly > band_bot - 2.6f) { // also just above the hem, where the bone shows through its antialiased edge
+                ao *= lerpf(0.45f, 1.0f, clampf((ly - band_bot) / 2.1f, 0.0f, 1.0f));
             }
 
             // Base weathered AAA bone shader
@@ -1740,18 +1776,14 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
             // Smooth AA blend of the classic chunky grinning teeth slits (box-filtered width prevents bass-pulse flicker)
             float t_aa = std::max(aa_px, 0.36f);
             float d_tooth = tooth_gap_sdf(lx, ly);
+            // Enamel polish first, then the dark gaps over it, so both fade continuously across the tooth edge
+            float e_win = smoothstep(7.0f, 8.2f, ly) * (1.0f - smoothstep(12.0f, 13.1f, ly))
+                        * (1.0f - smoothstep(5.4f, 6.4f, ax));
+            if (e_win > 0.001f) col = col * (1.0f + e_win * (-0.18f + 0.22f * smoothstep(0.0f, 0.9f, d_tooth)));
             if (d_tooth < t_aa) {
                 float gap_cov = 1.0f - smoothstep(-t_aa, t_aa, d_tooth);
                 Color gap_c = {0.03f, 0.02f, 0.035f};
                 col = lerp_col(col, gap_c, gap_cov * (1.0f - band_cov));
-            } else {
-                // Smoothly windowed enamel polish (eliminates hard row pop at ly=7.4!)
-                float e_win = smoothstep(7.0f, 8.2f, ly) * (1.0f - smoothstep(12.0f, 13.1f, ly))
-                            * (1.0f - smoothstep(5.4f, 6.4f, ax));
-                if (e_win > 0.001f) {
-                    float en_edge = smoothstep(0.0f, 0.9f, d_tooth);
-                    col = col * (1.0f + e_win * (-0.18f + 0.22f * en_edge));
-                }
             }
 
             // Smooth AA blend of the BIG hollow nasal cavity
@@ -1778,7 +1810,7 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
                     }
                 }
                 // Subtle brow shadow across very top of eye cavity
-                if (ly < -2.6f) sock_c = sock_c * 0.55f;
+                sock_c = sock_c * lerpf(0.55f, 1.0f, smoothstep(-2.6f - aa_px, -2.6f + aa_px, ly));
                 col = lerp_col(col, sock_c, e_cov * (1.0f - band_cov));
             }
 
