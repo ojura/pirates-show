@@ -525,27 +525,24 @@ struct ParticleSystem {
     }
 };
 
-// Procedural Ocean wave height
-static float wave_y(float x, float t, float base_y, float amp, float storm) {
-    float k1 = 0.032f, k2 = 0.075f, k3 = 0.145f;
-    float w1 = std::sin(x * k1 + t * (2.4f + storm * 1.4f));
-    float w2 = std::sin(x * k2 - t * (3.6f + storm * 1.8f) + 1.3f) * 0.45f;
-    float w3 = std::sin(x * k3 + t * 5.2f + 2.7f) * 0.22f * storm;
-    return base_y + (w1 + w2 + w3) * amp;
-}
-
-// Asymmetric trochoidal ocean swell (sharper crests, broader heavy troughs), world-unit scaled
-static float storm_swell(float x_px, float sc, float t, float base_y, float amp,
-                         float spd, float phase_off, float chop = 1.0f) {
+// Asymmetric trochoidal ocean swell using an integrated scroll coordinate (smooth under changing wave speeds)
+static float storm_swell_scroll(float x_px, float sc, float scroll, float base_y, float amp,
+                                float phase_off, float chop = 1.0f) {
     float u = x_px / std::max(sc, 0.25f);
-    float p1 = (u + t * spd) * 0.042f + phase_off;
-    float p2 = (u + t * spd * 1.32f) * 0.068f + phase_off * 1.7f + 1.4f;
-    float p3 = (u - t * spd * 0.42f) * 0.135f + 0.6f;
+    float p1 = (u + scroll) * 0.042f + phase_off;
+    float p2 = (u + scroll * 1.32f) * 0.068f + phase_off * 1.7f + 1.4f;
+    float p3 = (u - scroll * 0.42f) * 0.135f + 0.6f;
     // In canvas Y-down coords, +cos(2p) sharpens crests (min Y) & broadens troughs (max Y)
     float s1 = std::sin(p1) + 0.24f * std::cos(2.0f * p1);
     float s2 = (std::sin(p2) + 0.18f * std::cos(2.0f * p2)) * 0.44f;
     float s3 = std::sin(p3) * 0.12f * chop;
     return base_y + (s1 + s2 + s3) * amp;
+}
+
+// Constant-speed convenience wrapper for scenes with steady wave cadence
+static float storm_swell(float x_px, float sc, float t, float base_y, float amp,
+                         float spd, float phase_off, float chop = 1.0f) {
+    return storm_swell_scroll(x_px, sc, t * spd, base_y, amp, phase_off, chop);
 }
 
 // Reusable damped spring-damper buoyancy simulator for heavy wooden galleons
@@ -561,20 +558,20 @@ struct ShipBuoyancy {
         vpitch += imp_vpitch;
     }
 
-    void update(float base_x, float sc, float ship_sc, float dir,
-                float t, float dt,
-                float wave_base_y, float wave_amp, float wave_spd, float phase_off,
-                float draft_offset_sc = 2.0f,
-                float k_y = 11.0f, float c_y = 4.4f,
-                float k_p = 8.5f,  float c_p = 3.4f,
-                float pitch_scale = 0.95f, float max_pitch = 0.26f,
-                float surge_gain = 14.0f, float chop = 1.0f,
-                float* out_wy_bow = nullptr) {
+    void update_scroll(float base_x, float sc, float ship_sc, float dir,
+                       float scroll, float dt,
+                       float wave_base_y, float wave_amp, float phase_off,
+                       float draft_offset_sc = 2.0f,
+                       float k_y = 11.0f, float c_y = 4.4f,
+                       float k_p = 8.5f,  float c_p = 3.4f,
+                       float pitch_scale = 0.95f, float max_pitch = 0.26f,
+                       float surge_gain = 14.0f, float chop = 1.0f,
+                       float* out_wy_bow = nullptr) {
         float x_nom = base_x + surge_x * sc;
         float half_len = 23.5f * ship_sc;
-        float wy_l = storm_swell(x_nom - half_len, sc, t, wave_base_y, wave_amp, wave_spd, phase_off, chop);
-        float wy_m = storm_swell(x_nom,            sc, t, wave_base_y, wave_amp, wave_spd, phase_off, chop);
-        float wy_r = storm_swell(x_nom + half_len, sc, t, wave_base_y, wave_amp, wave_spd, phase_off, chop);
+        float wy_l = storm_swell_scroll(x_nom - half_len, sc, scroll, wave_base_y, wave_amp, phase_off, chop);
+        float wy_m = storm_swell_scroll(x_nom,            sc, scroll, wave_base_y, wave_amp, phase_off, chop);
+        float wy_r = storm_swell_scroll(x_nom + half_len, sc, scroll, wave_base_y, wave_amp, phase_off, chop);
         if (out_wy_bow) *out_wy_bow = (dir >= 0.0f) ? wy_r : wy_l;
 
         float target_y     = (0.28f * wy_l + 0.44f * wy_m + 0.28f * wy_r) - draft_offset_sc * sc;
@@ -604,6 +601,21 @@ struct ShipBuoyancy {
             surge_x += vx * sdt;
         }
     }
+
+    void update(float base_x, float sc, float ship_sc, float dir,
+                float t, float dt,
+                float wave_base_y, float wave_amp, float wave_spd, float phase_off,
+                float draft_offset_sc = 2.0f,
+                float k_y = 11.0f, float c_y = 4.4f,
+                float k_p = 8.5f,  float c_p = 3.4f,
+                float pitch_scale = 0.95f, float max_pitch = 0.26f,
+                float surge_gain = 14.0f, float chop = 1.0f,
+                float* out_wy_bow = nullptr) {
+        update_scroll(base_x, sc, ship_sc, dir, t * wave_spd, dt,
+                      wave_base_y, wave_amp, phase_off,
+                      draft_offset_sc, k_y, c_y, k_p, c_p,
+                      pitch_scale, max_pitch, surge_gain, chop, out_wy_bow);
+    }
 };
 
 // Draw Lightning Bolt
@@ -631,7 +643,7 @@ static void draw_lightning(Canvas& cv, float x0, float y0, float x1, float y1, u
 enum ShipStyle { SHIP_PEARL, SHIP_DUTCHMAN, SHIP_SILHOUETTE };
 
 static void draw_galleon(Canvas& cv, float cx, float cy, float sc, float pitch, float dir,
-                         ShipStyle style, float t, float lightning_boost = 0.0f) {
+                         ShipStyle style, float t, float lightning_boost = 0.0f, float detail_blend = 1.0f) {
     float cs = std::cos(pitch), sn = std::sin(pitch);
     auto xf = [&](float lx, float ly) -> std::pair<float,float> {
         float rx = lx * dir * sc;
@@ -641,12 +653,19 @@ static void draw_galleon(Canvas& cv, float cx, float cy, float sc, float pitch, 
 
     Color hull_dark, hull_mid, trim_col, sail_col, sail_hi, lantern_col;
     if (style == SHIP_PEARL) {
-        hull_dark   = {0.07f + lightning_boost*0.18f, 0.06f + lightning_boost*0.20f, 0.08f + lightning_boost*0.24f};
-        hull_mid    = {0.15f + lightning_boost*0.22f, 0.12f + lightning_boost*0.22f, 0.14f + lightning_boost*0.28f};
-        trim_col    = {0.72f, 0.54f, 0.18f};
-        sail_col    = {0.11f + lightning_boost*0.25f, 0.11f + lightning_boost*0.28f, 0.15f + lightning_boost*0.35f};
-        sail_hi     = {0.22f + lightning_boost*0.35f, 0.23f + lightning_boost*0.38f, 0.30f + lightning_boost*0.45f};
-        lantern_col = {1.0f, 0.72f, 0.22f};
+        Color p_hd = {0.07f + lightning_boost*0.18f, 0.06f + lightning_boost*0.20f, 0.08f + lightning_boost*0.24f};
+        Color p_hm = {0.15f + lightning_boost*0.22f, 0.12f + lightning_boost*0.22f, 0.14f + lightning_boost*0.28f};
+        Color p_tr = {0.72f, 0.54f, 0.18f};
+        Color p_sc = {0.11f + lightning_boost*0.25f, 0.11f + lightning_boost*0.28f, 0.15f + lightning_boost*0.35f};
+        Color p_sh = {0.22f + lightning_boost*0.35f, 0.23f + lightning_boost*0.38f, 0.30f + lightning_boost*0.45f};
+        Color p_ln = {1.0f, 0.72f, 0.22f};
+        float db = clampf(detail_blend, 0.0f, 1.0f);
+        hull_dark   = lerp_col({0.05f + lightning_boost*0.10f, 0.03f + lightning_boost*0.11f, 0.07f + lightning_boost*0.14f}, p_hd, db);
+        hull_mid    = lerp_col({0.09f + lightning_boost*0.12f, 0.05f + lightning_boost*0.13f, 0.10f + lightning_boost*0.16f}, p_hm, db);
+        trim_col    = lerp_col({0.35f, 0.22f, 0.12f}, p_tr, db);
+        sail_col    = lerp_col({0.06f + lightning_boost*0.14f, 0.04f + lightning_boost*0.15f, 0.09f + lightning_boost*0.18f}, p_sc, db);
+        sail_hi     = lerp_col({0.18f + lightning_boost*0.20f, 0.10f + lightning_boost*0.22f, 0.14f + lightning_boost*0.26f}, p_sh, db);
+        lantern_col = lerp_col({1.0f, 0.80f, 0.35f}, p_ln, db);
     } else if (style == SHIP_DUTCHMAN) {
         hull_dark   = {0.06f + lightning_boost*0.15f, 0.12f + lightning_boost*0.22f, 0.11f + lightning_boost*0.20f};
         hull_mid    = {0.11f + lightning_boost*0.18f, 0.22f + lightning_boost*0.25f, 0.19f + lightning_boost*0.22f};
