@@ -930,7 +930,7 @@ static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
             float n_fine = wp.n_fine;
 
             // 2) High-contrast 3D Wave Slope + Deep World-Water Trough Shading
-            float trough_occ = std::pow(world_depth, 0.82f);
+            float trough_occ = std::pow(std::max(0.0f, world_depth), 0.82f);
             float micro_lit  = clampf((n_rip - 0.5f) * 0.54f + (n_glt - 0.5f) * 0.30f, -0.36f, 0.40f);
             float facet      = smoothstep(0.32f, 0.78f, n_rip * 0.55f + n_glt * 0.45f);
             // Upper traveling shoulder catches sky light while deep trough drops rich & dark
@@ -2991,30 +2991,77 @@ int main(int argc, char** argv) {
             if (l2 > 0.05f) draw_lightning(cv, W*0.24f, 0, W*0.30f, hor + 4, 202u, l2);
             if (l3 > 0.05f) draw_lightning(cv, W*0.58f, 0, W*0.52f, hor + 5, 203u, l3);
 
-            // 5) Base Midnight Ocean: Analytic Nyquist-Band-Limited Perspective Plane (ZERO horizon aliasing!)
-            //    Smoothly drifts toward viewer during camera dolly & blends into rolling storm troughs.
-            const float sea_drift_x = wscroll_bg0 * 0.015f;
-            for (int y = std::max(0, int(hor)); y < H; ++y) {
-                float fy = (float(y) - hor) / std::max(1.0f, float(H) - hor);
-                float hor_blend = smoothstep(0.0f, 0.09f, fy); // velvety smooth calm horizon line
-                Color row_base = lerp_col({0.020f, 0.050f, 0.112f}, {0.006f, 0.018f, 0.048f}, std::pow(fy, 0.78f));
-                for (int x = 0; x < W; ++x) {
-                    OceanPlaneSample op = sample_ocean_plane(
-                        float(x), float(y), hor, W, sc,
-                        sea_drift_x, -cam_dolly_z, 0.0f, 46.0f, 13.0f, 0.0f
-                    );
-                    float swell_tint = lerpf(1.0f, 0.80f + 0.40f * op.n_rip, hor_blend);
-                    Color sea = row_base * swell_tint;
-                    if (moon_vis > 0.01f) {
-                        float ref_dx = (float(x) - mx + (op.n_rip - 0.5f) * 4.5f * sc * hor_blend) / (mr * (1.15f + fy * 3.8f));
-                        float env = std::exp(-ref_dx * ref_dx * 2.2f);
-                        float glint_band = smoothstep(0.36f, 0.78f, op.n_rip * 0.56f + op.n_glt * 0.44f);
-                        float spark = std::pow(clampf(op.n_glt * 1.06f, 0.0f, 1.0f), 4.0f) * 0.62f * op.aa_glt;
-                        float moon_ref = env * (0.14f + 0.68f * lerpf(0.35f, glint_band, op.aa_rip) + spark);
-                        sea = sea + Color{0.62f, 0.76f, 0.96f} * (moon_ref * (0.58f - fy * 0.22f) * moon_vis);
+            // 5) Base Midnight Ocean: Restored high-res aperiodic calm sea texture + moon path
+            //    with analytical adaptive anisotropic SSAA (kills horizon moire & dolly crawling
+            //    without blurring away the crisp glittering liquid ripples!), plus clamped fy >= 0
+            //    (eliminates negative-fy std::pow NaN black horizon line!) & sub-pixel horizon AA.
+            {
+                const float inv_sc  = 1.0f / std::max(0.35f, sc);
+                const float sea_h   = std::max(1.0f, float(H) - hor);
+                const float inv_sh  = 1.0f / sea_h;
+                const bool  dollying = (cam_push > 0.002f && storm < 0.99f);
+                const float rip_tz  = -t * 0.65f - cam_dolly_z * 0.75f;
+                const float glt_tx  = -t * 0.28f + 19.1f;
+                const float glt_tz  =  t * 0.52f - cam_dolly_z * 1.31f;
+                const float flash_b = l_flash * 0.36f;
+                const int   y_sea0  = std::max(0, int(std::floor(hor)));
+
+                std::vector<Color> row_acc(W);
+                for (int y = y_sea0; y < H; ++y) {
+                    const float fy_c = clampf((float(y) - hor) * inv_sh, 0.0f, 1.0f);
+                    // Exact pixel-footprint derivatives of the high-res glint octave
+                    const float p_depth_c = std::pow(fy_c + 0.06f, 0.58f);
+                    const float dr_dy_c   = 0.52f * std::pow(fy_c + 0.02f, -0.48f) * 28.0f * inv_sh;
+                    const float fx_glt    = 0.22f * inv_sc / p_depth_c;
+                    const float fy_glt    = dr_dy_c * 1.75f;
+                    // Stratified anisotropic SSAA: >= 3.2 taps per noise cell near horizon, smooth 2x2 during dolly
+                    int nx = std::clamp(int(std::ceil(fx_glt * 3.2f)), dollying ? 2 : 1, 4);
+                    int ny = std::clamp(int(std::ceil(fy_glt * 3.2f)), dollying ? 2 : 1, 10);
+                    const float inv_taps = 1.0f / float(nx * ny);
+
+                    std::fill(row_acc.begin(), row_acc.end(), Color{0.0f, 0.0f, 0.0f});
+                    for (int iy = 0; iy < ny; ++iy) {
+                        const float sy = (float(iy) + 0.5f) / float(ny) - 0.5f;
+                        const float y_s = std::max(hor, float(y) + sy);
+                        const float fy = clampf((y_s - hor) * inv_sh, 0.0f, 1.0f);
+                        const float p_depth = std::pow(fy + 0.06f, 0.58f);
+                        const float inv_pd  = 1.0f / p_depth;
+                        const float r_row   = std::pow(fy + 0.02f, 0.52f) * 28.0f;
+                        const float k_rx    = 0.085f * inv_sc * inv_pd;
+                        const float k_gx    = 0.22f  * inv_sc * inv_pd;
+                        const float r_y     = r_row + rip_tz;
+                        const float g_y     = r_row * 1.75f + glt_tz;
+                        const float inv_mw  = 1.0f / (mr * (1.15f + fy * 3.8f));
+                        const float moon_fy = (0.62f - fy * 0.22f) * moon_vis;
+                        const Color base_r  = lerp_col({0.020f, 0.052f, 0.115f}, {0.008f, 0.022f, 0.058f}, fy);
+
+                        for (int ix = 0; ix < nx; ++ix) {
+                            const float sx = (float(ix) + 0.5f) / float(nx) - 0.5f;
+                            for (int x = 0; x < W; ++x) {
+                                const float x_s = float(x) + sx;
+                                const float n_rip = vnoise2(x_s * k_rx + 4.3f, r_y);
+                                const float n_glt = vnoise2(x_s * k_gx + glt_tx, g_y);
+                                Color sea = base_r * (0.85f + 0.30f * n_rip);
+                                if (moon_vis > 0.01f) {
+                                    float ref_dx = (x_s - mx + (n_rip - 0.5f) * 5.0f * sc) * inv_mw;
+                                    float env = std::exp(-ref_dx * ref_dx * 2.2f);
+                                    float glint_band = smoothstep(0.36f, 0.78f, n_rip * 0.55f + n_glt * 0.55f);
+                                    float spark = std::pow(clampf(n_glt * 1.08f, 0.0f, 1.0f), 4.0f) * 0.65f;
+                                    float moon_ref = env * (0.14f + 0.72f * glint_band + spark);
+                                    sea = sea + Color{0.64f, 0.78f, 0.98f} * (moon_ref * moon_fy);
+                                }
+                                row_acc[x] = row_acc[x] + sea;
+                            }
+                        }
                     }
-                    sea = sea + Color{0.18f, 0.28f, 0.46f} * (l_flash * 0.28f);
-                    cv.set_px(x, y, sea);
+
+                    const Color flash_add = Color{0.22f, 0.34f, 0.52f} * flash_b;
+                    const float sea_cov = (y == y_sea0) ? clampf(float(y + 1) - hor, 0.0f, 1.0f) : 1.0f;
+                    if (sea_cov >= 0.995f) {
+                        for (int x = 0; x < W; ++x) cv.set_px(x, y, row_acc[x] * inv_taps + flash_add);
+                    } else {
+                        for (int x = 0; x < W; ++x) cv.blend_px(x, y, row_acc[x] * inv_taps + flash_add, sea_cov);
+                    }
                 }
             }
 
@@ -4076,23 +4123,65 @@ int main(int argc, char** argv) {
                 cv.glow_circle(sun_x, hor, 12.0f * sc * green_flash, {0.75f, 1.0f, 0.88f}, green_flash * 0.75f);
             }
 
-            // Calm glittering Caribbean ocean with Nyquist-band-limited perspective sun/emerald path
-            for (int y = std::max(0, int(hor)); y < H; ++y) {
-                float fy = (float(y) - hor) / std::max(1.0f, float(H) - hor);
-                float hor_b = smoothstep(0.0f, 0.09f, fy);
-                Color base_row = lerp_col({0.14f, 0.105f, 0.21f}, {0.015f, 0.042f, 0.108f}, fy);
-                Color ref_col  = lerp_col({1.0f, 0.68f, 0.22f}, {0.15f, 1.0f, 0.58f}, green_flash * 0.88f);
-                for (int x = 0; x < W; ++x) {
-                    OceanPlaneSample op = sample_ocean_plane(float(x), float(y), hor, W, sc, t * 0.16f, -t * 0.045f, 0.0f, 46.0f, 13.0f, 4.1f);
-                    Color sea = base_row * lerpf(1.0f, 0.84f + 0.32f * op.n_rip, hor_b);
-                    float wide_env = std::exp(-std::pow((float(x) - sun_x) / (sun_r * (2.6f + fy * 4.5f)), 2.0f));
-                    sea = sea + ref_col * (wide_env * smoothstep(0.55f, 0.88f, op.n_rip) * (0.16f - fy * 0.06f) * hor_b);
-                    float ref_dx = (float(x) - sun_x + (op.n_rip - 0.5f) * 4.8f * sc * hor_b) / (sun_r * (0.95f + fy * 3.1f));
-                    float env = std::exp(-ref_dx * ref_dx * 2.1f);
-                    float glint_band = smoothstep(0.34f, 0.78f, op.n_rip * 0.56f + op.n_glt * 0.44f);
-                    float spark = std::pow(clampf(op.n_glt * 1.06f, 0.0f, 1.0f), 4.0f) * 0.65f * op.aa_glt;
-                    sea = sea + ref_col * (env * (0.18f + 0.72f * lerpf(0.35f, glint_band, op.aa_rip) + spark) * (0.92f - fy * 0.30f));
-                    cv.set_px(x, y, sea);
+            // Calm glittering Caribbean ocean: restored high-res aperiodic sun/emerald path
+            // with analytical adaptive anisotropic SSAA (crisp shimmering water, zero horizon moire!)
+            {
+                const float inv_sc = 1.0f / std::max(0.35f, sc);
+                const float sea_h  = std::max(1.0f, float(H) - hor);
+                const float inv_sh = 1.0f / sea_h;
+                const Color ref_col = lerp_col({1.0f, 0.68f, 0.22f}, {0.15f, 1.0f, 0.58f}, green_flash * 0.88f);
+                const float glt_tx  = -t * 0.26f + 27.3f;
+                const int   y_sea0  = std::max(0, int(std::floor(hor)));
+
+                std::vector<Color> row_acc(W);
+                for (int y = y_sea0; y < H; ++y) {
+                    const float fy_c      = clampf((float(y) - hor) * inv_sh, 0.0f, 1.0f);
+                    const float p_depth_c = std::pow(fy_c + 0.06f, 0.58f);
+                    const float dr_dy_c   = 0.52f * std::pow(fy_c + 0.02f, -0.48f) * 28.0f * inv_sh;
+                    const float fx_glt    = 0.22f * inv_sc / p_depth_c;
+                    const float fy_glt    = dr_dy_c * 1.75f;
+                    int nx = std::clamp(int(std::ceil(fx_glt * 3.2f)), 1, 4);
+                    int ny = std::clamp(int(std::ceil(fy_glt * 3.2f)), 1, 10);
+                    const float inv_taps = 1.0f / float(nx * ny);
+
+                    std::fill(row_acc.begin(), row_acc.end(), Color{0.0f, 0.0f, 0.0f});
+                    for (int iy = 0; iy < ny; ++iy) {
+                        const float sy = (float(iy) + 0.5f) / float(ny) - 0.5f;
+                        const float y_s = std::max(hor, float(y) + sy);
+                        const float fy = clampf((y_s - hor) * inv_sh, 0.0f, 1.0f);
+                        const float p_depth  = std::pow(fy + 0.06f, 0.58f);
+                        const float inv_pd   = 1.0f / p_depth;
+                        const float r_row    = std::pow(fy + 0.02f, 0.52f) * 28.0f;
+                        const float k_rx     = 0.085f * inv_sc * inv_pd;
+                        const float k_gx     = 0.22f  * inv_sc * inv_pd;
+                        const float r_y      = r_row - t * 0.60f;
+                        const float g_y      = r_row * 1.75f + t * 0.48f;
+                        const float inv_ww   = 1.0f / (sun_r * (2.6f + fy * 4.5f));
+                        const float inv_cw   = 1.0f / (sun_r * (0.95f + fy * 3.1f));
+                        const float wide_amp = 0.16f - fy * 0.06f;
+                        const float core_amp = 0.92f - fy * 0.30f;
+                        const Color base_row = lerp_col({0.14f, 0.105f, 0.21f}, {0.015f, 0.042f, 0.108f}, fy);
+
+                        for (int ix = 0; ix < nx; ++ix) {
+                            const float sx = (float(ix) + 0.5f) / float(nx) - 0.5f;
+                            for (int x = 0; x < W; ++x) {
+                                const float x_s = float(x) + sx;
+                                const float n_rip = vnoise2(x_s * k_rx + 9.7f, r_y);
+                                const float n_glt = vnoise2(x_s * k_gx + glt_tx, g_y);
+                                Color sea = base_row * (0.84f + 0.32f * n_rip);
+                                float wd_dx = (x_s - sun_x) * inv_ww;
+                                float wide_env = std::exp(-wd_dx * wd_dx);
+                                sea = sea + ref_col * (wide_env * smoothstep(0.55f, 0.88f, n_rip) * wide_amp);
+                                float ref_dx = (x_s - sun_x + (n_rip - 0.5f) * 5.2f * sc) * inv_cw;
+                                float env = std::exp(-ref_dx * ref_dx * 2.1f);
+                                float glint_band = smoothstep(0.34f, 0.78f, n_rip * 0.54f + n_glt * 0.56f);
+                                float spark = std::pow(clampf(n_glt * 1.08f, 0.0f, 1.0f), 4.0f) * 0.70f;
+                                sea = sea + ref_col * (env * (0.18f + 0.78f * glint_band + spark) * core_amp);
+                                row_acc[x] = row_acc[x] + sea;
+                            }
+                        }
+                    }
+                    for (int x = 0; x < W; ++x) cv.set_px(x, y, row_acc[x] * inv_taps);
                 }
             }
 
