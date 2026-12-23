@@ -534,6 +534,78 @@ static float wave_y(float x, float t, float base_y, float amp, float storm) {
     return base_y + (w1 + w2 + w3) * amp;
 }
 
+// Asymmetric trochoidal ocean swell (sharper crests, broader heavy troughs), world-unit scaled
+static float storm_swell(float x_px, float sc, float t, float base_y, float amp,
+                         float spd, float phase_off, float chop = 1.0f) {
+    float u = x_px / std::max(sc, 0.25f);
+    float p1 = (u + t * spd) * 0.042f + phase_off;
+    float p2 = (u + t * spd * 1.32f) * 0.068f + phase_off * 1.7f + 1.4f;
+    float p3 = (u - t * spd * 0.42f) * 0.135f + 0.6f;
+    // In canvas Y-down coords, +cos(2p) sharpens crests (min Y) & broadens troughs (max Y)
+    float s1 = std::sin(p1) + 0.24f * std::cos(2.0f * p1);
+    float s2 = (std::sin(p2) + 0.18f * std::cos(2.0f * p2)) * 0.44f;
+    float s3 = std::sin(p3) * 0.12f * chop;
+    return base_y + (s1 + s2 + s3) * amp;
+}
+
+// Reusable damped spring-damper buoyancy simulator for heavy wooden galleons
+struct ShipBuoyancy {
+    bool  init = false;
+    float y = 0.0f, vy = 0.0f;
+    float pitch = 0.0f, vpitch = 0.0f;
+    float surge_x = 0.0f, vx = 0.0f;
+
+    void kick(float imp_vx, float imp_vy, float imp_vpitch) {
+        vx += imp_vx;
+        vy += imp_vy;
+        vpitch += imp_vpitch;
+    }
+
+    void update(float base_x, float sc, float ship_sc, float dir,
+                float t, float dt,
+                float wave_base_y, float wave_amp, float wave_spd, float phase_off,
+                float draft_offset_sc = 2.0f,
+                float k_y = 11.0f, float c_y = 4.4f,
+                float k_p = 8.5f,  float c_p = 3.4f,
+                float pitch_scale = 0.95f, float max_pitch = 0.26f,
+                float surge_gain = 14.0f, float chop = 1.0f,
+                float* out_wy_bow = nullptr) {
+        float x_nom = base_x + surge_x * sc;
+        float half_len = 23.5f * ship_sc;
+        float wy_l = storm_swell(x_nom - half_len, sc, t, wave_base_y, wave_amp, wave_spd, phase_off, chop);
+        float wy_m = storm_swell(x_nom,            sc, t, wave_base_y, wave_amp, wave_spd, phase_off, chop);
+        float wy_r = storm_swell(x_nom + half_len, sc, t, wave_base_y, wave_amp, wave_spd, phase_off, chop);
+        if (out_wy_bow) *out_wy_bow = (dir >= 0.0f) ? wy_r : wy_l;
+
+        float target_y     = (0.28f * wy_l + 0.44f * wy_m + 0.28f * wy_r) - draft_offset_sc * sc;
+        float target_pitch = clampf(std::atan2(wy_r - wy_l, 2.0f * half_len) * pitch_scale, -max_pitch, max_pitch);
+
+        if (!init) {
+            init = true;
+            y = target_y; vy = 0.0f;
+            pitch = target_pitch; vpitch = 0.0f;
+            surge_x = 0.0f; vx = 0.0f;
+            return;
+        }
+        int steps = std::max(1, int(std::ceil(dt / 0.01f)));
+        float sdt = dt / float(steps);
+        for (int st = 0; st < steps; ++st) {
+            float ay = (target_y - y) * k_y - vy * c_y;
+            vy += ay * sdt;
+            y  += vy * sdt;
+
+            float ap = (target_pitch - pitch) * k_p - vpitch * c_p;
+            vpitch += ap * sdt;
+            pitch  += vpitch * sdt;
+
+            float target_surge = clampf(pitch * surge_gain, -5.0f, 5.0f);
+            float ax = (target_surge - surge_x) * 4.5f - vx * 3.2f;
+            vx      += ax * sdt;
+            surge_x += vx * sdt;
+        }
+    }
+};
+
 // Draw Lightning Bolt
 static void draw_lightning(Canvas& cv, float x0, float y0, float x1, float y1, uint32_t seed, float intensity, int depth = 0) {
     if (intensity <= 0.05f || depth > 2) return;
@@ -1198,10 +1270,12 @@ int main(int argc, char** argv) {
     float flash_white = 0.0f;
     std::array<float, 24> smooth_bands{};
     float smooth_bass = 0.0f;
-    bool  act2_init = false;
-    float pearl_y_cur = 0.0f, pearl_vy = 0.0f;
-    float pearl_pitch_cur = 0.0f, pearl_vpitch = 0.0f;
-    float pearl_surge_x = 0.0f, pearl_vx = 0.0f;
+    ShipBuoyancy act1_pearl;
+    ShipBuoyancy act2_pearl;
+    ShipBuoyancy act4_pearl;
+    ShipBuoyancy act4_dutch;
+    ShipBuoyancy act5_pearl;
+    ShipBuoyancy act6_pearl;
 
     int raw_frame = 0;
     const int total_raw_frames = int(TOTAL_DUR * raw_fps);
@@ -1332,11 +1406,14 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Distant silhouette of the Black Pearl approaching through mist
+            // Distant silhouette of the Black Pearl gliding on slow midnight swells
             float ship_sc = lerpf(0.42f, 0.88f, smoothstep(6.5f, 11.4f, t)) * sc;
-            float ship_x = lerpf(W * 0.24f, W * 0.46f, smoothstep(0.0f, 11.4f, t));
-            float ship_y = hor + 3.0f * sc + std::sin(t * 2.1f) * 1.5f;
-            draw_galleon(cv, ship_x, ship_y, ship_sc, std::sin(t * 1.7f) * 0.05f, 1.0f, SHIP_SILHOUETTE, t, l_flash);
+            float ship_base_x = lerpf(W * 0.24f, W * 0.46f, smoothstep(0.0f, 11.4f, t));
+            act1_pearl.update(ship_base_x, sc, ship_sc, 1.0f, t, dt,
+                              hor + 4.0f * sc, 1.8f * sc, 16.0f, 0.4f,
+                              1.0f, 7.0f, 3.8f, 6.0f, 3.0f, 0.80f, 0.11f, 6.0f, 0.30f);
+            draw_galleon(cv, ship_base_x + act1_pearl.surge_x * sc, act1_pearl.y, ship_sc,
+                         act1_pearl.pitch, 1.0f, SHIP_SILHOUETTE, t, l_flash);
 
             // 3D Enchanted Golden Compass rising in center
             float comp_a = smoothstep(1.2f, 2.8f, t) * (1.0f - smoothstep(8.2f, 10.2f, t));
@@ -1390,20 +1467,6 @@ int main(int argc, char** argv) {
             if (l2 > 0.05f) draw_lightning(cv, W*0.24f, 0, W*0.30f, hor + 4, 202u, l2);
             if (l3 > 0.05f) draw_lightning(cv, W*0.58f, 0, W*0.52f, hor + 6, 203u, l3);
 
-            // Asymmetric trochoidal storm swell (sharper crests, broader heavy troughs)
-            // Scaled in world units (x / sc) so wave cadence & feel stay weighty at any resolution
-            auto storm_swell = [&](float x_px, float tt, float base_y, float amp, float spd, float phase_off) -> float {
-                float u = x_px / std::max(sc, 0.25f);
-                float p1 = (u + tt * spd) * 0.042f + phase_off;          // ~3.9s primary ocean swell
-                float p2 = (u + tt * spd * 1.32f) * 0.068f + phase_off * 1.7f + 1.4f; // irregular cross-swell
-                float p3 = (u - tt * spd * 0.42f) * 0.135f + 0.6f;       // wind chop
-                // In canvas Y-down coords, +cos(2p) sharpens crests (min Y) & broadens troughs (max Y)
-                float s1 = std::sin(p1) + 0.24f * std::cos(2.0f * p1);
-                float s2 = (std::sin(p2) + 0.18f * std::cos(2.0f * p2)) * 0.44f;
-                float s3 = std::sin(p3) * 0.12f;
-                return base_y + (s1 + s2 + s3) * amp;
-            };
-
             // Far & mid-background rolling storm ocean layers
             for (int bg_l = 0; bg_l < 2; ++bg_l) {
                 float by  = hor + (bg_l == 0 ? 0.0f : 6.0f * sc);
@@ -1411,7 +1474,7 @@ int main(int argc, char** argv) {
                 float spd = (bg_l == 0 ? 22.0f : 31.0f);
                 float ph  = (bg_l == 0 ? 0.0f : 2.1f);
                 for (int x = 0; x < W; ++x) {
-                    int wy = int(storm_swell(float(x), t, by, amp, spd, ph));
+                    int wy = int(storm_swell(float(x), sc, t, by, amp, spd, ph));
                     for (int y = std::max(0, wy); y < H; ++y) {
                         float d = (y - wy) / std::max(1.0f, float(H - wy));
                         Color wc = (bg_l == 0)
@@ -1429,58 +1492,21 @@ int main(int argc, char** argv) {
             // Hero Black Pearl with damped buoyancy physics (weighty heave, rotational inertia & wave-slope surge)
             float pearl_sc = 1.48f * sc;
             float base_ship_x = W * (0.44f + 0.07f * smoothstep(11.5f, 24.5f, t));
-            float ship_x_nom  = base_ship_x + pearl_surge_x * sc;
-            float ship_wave_y = hor + 10.5f * sc;
-            float ship_wave_amp = 5.4f * sc;
-            float ship_wave_spd = 36.0f;
+            float wy_bow = hor + 10.5f * sc;
+            act2_pearl.update(base_ship_x, sc, pearl_sc, 1.0f, t, dt,
+                              hor + 10.5f * sc, 5.4f * sc, 36.0f, 0.8f,
+                              2.2f, 11.0f, 4.4f, 8.5f, 3.4f, 0.95f, 0.25f, 14.0f, 1.0f, &wy_bow);
 
-            // Sample 3 buoyancy stations along the hull (stern, midship, bow) on the active storm swell
-            float wy_stern = storm_swell(ship_x_nom - 23.0f * pearl_sc, t, ship_wave_y, ship_wave_amp, ship_wave_spd, 0.8f);
-            float wy_mid   = storm_swell(ship_x_nom,                    t, ship_wave_y, ship_wave_amp, ship_wave_spd, 0.8f);
-            float wy_bow   = storm_swell(ship_x_nom + 24.0f * pearl_sc, t, ship_wave_y, ship_wave_amp, ship_wave_spd, 0.8f);
-
-            float target_y     = (0.28f * wy_stern + 0.44f * wy_mid + 0.28f * wy_bow) - 2.2f * sc;
-            float target_pitch = clampf(std::atan2(wy_bow - wy_stern, 47.0f * pearl_sc) * 0.95f, -0.26f, 0.24f);
-
-            if (!act2_init) {
-                act2_init = true;
-                pearl_y_cur = target_y;
-                pearl_vy = 0.0f;
-                pearl_pitch_cur = target_pitch;
-                pearl_vpitch = 0.0f;
-                pearl_surge_x = 0.0f;
-                pearl_vx = 0.0f;
-            } else {
-                // Sub-stepped damped harmonic oscillators for heavy galleon mass & realistic phase lag
-                int steps = std::max(1, int(std::ceil(dt / 0.01f)));
-                float sdt = dt / float(steps);
-                for (int st = 0; st < steps; ++st) {
-                    float ay = (target_y - pearl_y_cur) * 11.0f - pearl_vy * 4.4f;
-                    pearl_vy += ay * sdt;
-                    pearl_y_cur += pearl_vy * sdt;
-
-                    float ap = (target_pitch - pearl_pitch_cur) * 8.5f - pearl_vpitch * 3.4f;
-                    pearl_vpitch += ap * sdt;
-                    pearl_pitch_cur += pearl_vpitch * sdt;
-
-                    // Subtle wave-slope surge: slides forward down crests, eases back climbing swells
-                    float target_surge = clampf(pearl_pitch_cur * 14.0f, -4.5f, 4.5f);
-                    float ax = (target_surge - pearl_surge_x) * 4.5f - pearl_vx * 3.2f;
-                    pearl_vx += ax * sdt;
-                    pearl_surge_x += pearl_vx * sdt;
-                }
-            }
-
-            float ship_x = base_ship_x + pearl_surge_x * sc + shx;
-            float ship_y = pearl_y_cur + shy;
-            float pitch  = pearl_pitch_cur;
+            float ship_x = base_ship_x + act2_pearl.surge_x * sc + shx;
+            float ship_y = act2_pearl.y + shy;
+            float pitch  = act2_pearl.pitch;
 
             draw_galleon(cv, ship_x, ship_y, pearl_sc, pitch, 1.0f, SHIP_PEARL, t, l_flash);
 
             // Reactive bow-slam spray: erupts dramatically when the prow plunges into an oncoming crest!
             float bow_x  = ship_x + std::cos(pitch) * 23.0f * pearl_sc;
             float bow_y  = ship_y + std::sin(pitch) * 23.0f * pearl_sc + 1.5f * pearl_sc;
-            float bow_vy = pearl_vy + 23.0f * pearl_sc * pearl_vpitch;
+            float bow_vy = act2_pearl.vy + 23.0f * pearl_sc * act2_pearl.vpitch;
             bool slamming = (bow_vy > 6.0f * sc && bow_y > wy_bow - 5.0f * sc);
             int spray_n = slamming ? 4 : (rng.frand() < 0.30f ? 1 : 0);
             for (int sp = 0; sp < spray_n; ++sp) {
@@ -1499,7 +1525,7 @@ int main(int argc, char** argv) {
                 float spd = (layer == 0 ? 38.0f : 50.0f);
                 float ph  = (layer == 0 ? 0.8f : 3.4f);
                 for (int x = 0; x < W; ++x) {
-                    float yf = storm_swell(float(x), t, by, amp, spd, ph) + shy;
+                    float yf = storm_swell(float(x), sc, t, by, amp, spd, ph) + shy;
                     int wy = int(yf);
                     for (int y = std::max(0, wy); y < H; ++y) {
                         float depth = (y - wy) / std::max(1.0f, float(H - wy));
@@ -1625,24 +1651,65 @@ int main(int argc, char** argv) {
                 sky = sky + Color{0.45f, 0.25f, 0.08f} * clampf(shake * 0.22f, 0.0f, 0.6f);
                 for (int x = 0; x < W; ++x) cv.set_px(x, y, sky);
             }
-            // Background sea
+            // Rolling distant & mid-background battle sea layers
             for (int y = int(hor); y < H; ++y) {
                 float fy = (y - hor) / std::max(1.0f, H - hor);
-                Color sc_c = lerp_col({0.03f, 0.13f, 0.18f}, {0.01f, 0.04f, 0.07f}, fy);
+                Color sc_c = lerp_col({0.025f, 0.10f, 0.15f}, {0.01f, 0.035f, 0.065f}, fy);
                 for (int x = 0; x < W; ++x) cv.set_px(x, y, sc_c);
             }
+            for (int x = 0; x < W; ++x) {
+                int wy = int(storm_swell(float(x), sc, t, hor + 4.5f * sc, 3.4f * sc, 24.0f, 1.9f, 0.85f));
+                for (int y = std::max(0, wy); y < H; ++y) {
+                    float d = (y - wy) / std::max(1.0f, float(H - wy));
+                    Color wc = lerp_col({0.03f, 0.135f, 0.19f}, {0.01f, 0.04f, 0.075f}, d);
+                    if (y - wy < 2 && std::sin(float(x) / sc * 0.15f + t * 2.4f) > 0.2f) {
+                        wc = lerp_col(wc, {0.72f, 0.86f, 0.92f}, 0.42f);
+                    }
+                    cv.set_px(x, y, wc);
+                }
+            }
 
-            // Ship positions
-            float pearl_x = W * 0.23f + shx;
-            float dutch_x = W * 0.77f + shx;
-            float pearl_y = wave_y(pearl_x + t*30.0f, t, hor + 8.0f*sc, 4.5f*sc, 1.0f) + shy;
-            float dutch_y = wave_y(dutch_x - t*26.0f, t, hor + 8.0f*sc, 4.5f*sc, 1.0f) + shy;
+            // Both warships riding the same heavy trochoidal battle swell with damped buoyancy & cannon recoil!
             float b_sc = 1.12f * sc;
+            float pearl_base_x = W * 0.23f;
+            float dutch_base_x = W * 0.77f;
+            float pearl_bow_wy = hor + 9.0f * sc;
+            float dutch_bow_wy = hor + 9.0f * sc;
 
-            draw_galleon(cv, pearl_x, pearl_y, b_sc, std::sin(t * 2.2f) * 0.06f,  1.0f, SHIP_PEARL,    t, clampf(shake*0.25f, 0.0f, 0.7f));
-            draw_galleon(cv, dutch_x, dutch_y, b_sc, std::cos(t * 2.0f) * 0.06f, -1.0f, SHIP_DUTCHMAN, t, clampf(shake*0.25f, 0.0f, 0.7f));
+            act4_pearl.update(pearl_base_x, sc, b_sc,  1.0f, t, dt,
+                              hor + 9.2f * sc, 4.6f * sc, 32.0f, 0.5f,
+                              1.8f, 10.5f, 4.2f, 8.2f, 3.3f, 0.95f, 0.22f, 11.0f, 0.95f, &pearl_bow_wy);
+            act4_dutch.update(dutch_base_x, sc, b_sc, -1.0f, t, dt,
+                              hor + 9.2f * sc, 4.6f * sc, 32.0f, 0.5f,
+                              1.8f,  9.5f, 4.0f, 7.4f, 3.1f, 0.95f, 0.22f, 11.0f, 0.95f, &dutch_bow_wy);
 
-            // Process synchronized Cannon Broadsides!
+            float pearl_x = pearl_base_x + act4_pearl.surge_x * sc + shx;
+            float pearl_y = act4_pearl.y + shy;
+            float dutch_x = dutch_base_x + act4_dutch.surge_x * sc + shx;
+            float dutch_y = act4_dutch.y + shy;
+
+            float battle_glow = clampf(shake * 0.25f, 0.0f, 0.7f);
+            draw_galleon(cv, pearl_x, pearl_y, b_sc, act4_pearl.pitch,  1.0f, SHIP_PEARL,    t, battle_glow);
+            draw_galleon(cv, dutch_x, dutch_y, b_sc, act4_dutch.pitch, -1.0f, SHIP_DUTCHMAN, t, battle_glow);
+
+            // Reactive bow-slam spray on both warships when plunging into swells
+            auto emit_bow_spray = [&](float sx, float sy, float p_ang, float p_vy, float p_vp, float dir, float bow_wy) {
+                float bx = sx + std::cos(p_ang) * (22.0f * b_sc * dir);
+                float by = sy + std::sin(p_ang) * (22.0f * b_sc * dir) + 1.2f * b_sc;
+                float bvy = p_vy + (22.0f * b_sc * dir) * p_vp;
+                if (bvy > 5.0f * sc && by > bow_wy - 4.5f * sc) {
+                    for (int sp = 0; sp < 2; ++sp) {
+                        ps.spawn(bx + rng.range(-2.0f, 2.0f) * sc, by,
+                                 dir * rng.range(-24.0f, 8.0f), rng.range(-34.0f, -12.0f),
+                                 rng.range(0.30f, 0.75f), rng.range(0.8f, 1.5f),
+                                 {0.78f, 0.90f, 0.96f}, false, 65.0f);
+                    }
+                }
+            };
+            emit_bow_spray(pearl_x, pearl_y, act4_pearl.pitch, act4_pearl.vy, act4_pearl.vpitch,  1.0f, pearl_bow_wy);
+            emit_bow_spray(dutch_x, dutch_y, act4_dutch.pitch, act4_dutch.vy, act4_dutch.vpitch, -1.0f, dutch_bow_wy);
+
+            // Process synchronized Cannon Broadsides with real recoil & hull-impact rocking!
             for (auto& shot : shots) {
                 float age = t - shot.t0;
                 if (age < 0.0f || age > 1.45f) continue;
@@ -1652,13 +1719,14 @@ int main(int argc, char** argv) {
                 float x_end   = shot.from_left ? (dutch_x - 8.0f*b_sc)  : (pearl_x + 8.0f*b_sc);
                 float y_end   = (shot.from_left ? dutch_y : pearl_y) - 4.0f*b_sc;
 
-                // Muzzle flash & smoke burst at t0!
+                // Muzzle flash, smoke burst & physical broadside recoil at t0!
                 if (!shot.exploded) {
                     shot.exploded = true;
                     shake = std::max(shake, 2.8f);
+                    if (shot.from_left) act4_pearl.kick(-9.5f, 2.2f * sc, -0.32f);
+                    else                act4_dutch.kick( 9.5f, 2.2f * sc,  0.32f);
                     ps.explode(x_start, y_start, 36, 36.0f, {1.0f, 0.90f, 0.40f}, {0.95f, 0.35f, 0.08f}, 12.0f);
-                    // Smoke cloud
-                    for (int s = 0; s < 14; ++s) {
+                    for (int s_i = 0; s_i < 14; ++s_i) {
                         ps.spawn(x_start, y_start, (shot.from_left ? 1.0f : -1.0f)*rng.range(8, 28), rng.range(-12, 6),
                                  rng.range(0.6f, 1.3f), rng.range(2.2f, 4.2f), {0.55f, 0.56f, 0.60f}, false, -6.0f);
                     }
@@ -1679,6 +1747,8 @@ int main(int argc, char** argv) {
                 } else if (!shot.splashed) {
                     shot.splashed = true;
                     shake = std::max(shake, 2.2f);
+                    if (shot.from_left) act4_dutch.kick( 7.0f, 3.6f * sc,  0.38f);
+                    else                act4_pearl.kick(-7.0f, 3.6f * sc, -0.38f);
                     ps.explode(x_end, y_end, 42, 42.0f, {1.0f, 0.85f, 0.30f}, {1.0f, 0.22f, 0.04f}, 30.0f);
                     ps.splash(x_end + rng.range(-8, 8)*sc, hor + 10.0f*sc, 34, 46.0f*sc);
                 }
@@ -1695,20 +1765,24 @@ int main(int argc, char** argv) {
                         ps.explode(sx, sy, 28, 48.0f, {1.0f, 1.0f, 0.90f}, {0.65f, 0.85f, 1.0f}, 35.0f);
                     }
                     float k = 1.0f - age / 0.45f;
-                    // Crossing bright cutlass glint X!
                     cv.draw_thick_line(sx - 12*sc*k, sy - 9*sc*k, sx + 12*sc*k, sy + 9*sc*k, 1.8f, {0.95f, 0.98f, 1.0f}, k, true);
                     cv.draw_thick_line(sx - 12*sc*k, sy + 9*sc*k, sx + 12*sc*k, sy - 9*sc*k, 1.8f, {1.0f, 0.92f, 0.55f}, k, true);
                     cv.glow_circle(sx, sy, 10.0f*sc*k, {1.0f, 0.95f, 0.70f}, k * 0.95f);
                 }
             }
 
-            // Foreground battle waves
+            // Foreground battle waves matching the trochoidal ocean swell
             for (int x = 0; x < W; ++x) {
-                int wy = int(wave_y(float(x) + t * 38.0f, t * 1.15f, hor + 13.5f * sc, 5.2f * sc, 1.1f) + shy);
+                float by = hor + 13.5f * sc;
+                float amp = 4.9f * sc;
+                float yf = storm_swell(float(x), sc, t, by, amp, 38.0f, 2.7f, 1.05f) + shy;
+                int wy = int(yf);
                 for (int y = std::max(0, wy); y < H; ++y) {
                     float d = (y - wy) / std::max(1.0f, float(H - wy));
                     Color wc = lerp_col({0.03f, 0.15f, 0.21f}, {0.01f, 0.04f, 0.08f}, d);
-                    if (y - wy <= 1) wc = lerp_col(wc, {0.82f, 0.92f, 0.96f}, 0.65f);
+                    if (y - wy <= 1 && (yf < by - amp * 0.15f || std::sin(float(x)/sc * 0.16f + t * 2.8f) > 0.30f)) {
+                        wc = lerp_col(wc, {0.82f, 0.92f, 0.96f}, 0.68f);
+                    }
                     cv.set_px(x, y, wc);
                 }
             }
@@ -1781,11 +1855,17 @@ int main(int argc, char** argv) {
                 draw_lightning(cv, W*0.80f, 0, W*0.72f, hor + 10, 502u, l_flash);
             }
 
-            // Black Pearl desperately circling the edge of the maelstrom!
-            float orbit = (t - 51.5f) * 0.35f;
-            float ship_x = W * (0.24f + 0.05f * std::cos(orbit)) + shx;
-            float ship_y = H * 0.56f + std::sin(t * 3.0f) * 3.2f * sc + shy;
-            draw_galleon(cv, ship_x, ship_y, 0.92f * sc, 0.12f * std::sin(t * 2.5f), 1.0f, SHIP_PEARL, t, l_flash);
+            // Black Pearl desperately riding turbulent maelstrom swells around the vortex rim!
+            float orbit = (t - 51.5f) * 0.32f;
+            float m_sc = 0.92f * sc;
+            float ship_base_x = W * (0.24f + 0.05f * std::cos(orbit));
+            float mael_y = H * 0.56f + std::sin(orbit) * 2.2f * sc;
+            act5_pearl.update(ship_base_x, sc, m_sc, 1.0f, t, dt,
+                              mael_y, 4.4f * sc, 42.0f, 1.2f,
+                              0.5f, 11.5f, 4.0f, 9.0f, 3.2f, 1.05f, 0.24f, 12.0f, 1.25f);
+            float ship_x = ship_base_x + act5_pearl.surge_x * sc + shx;
+            float ship_y = act5_pearl.y + shy;
+            draw_galleon(cv, ship_x, ship_y, m_sc, act5_pearl.pitch, 1.0f, SHIP_PEARL, t, l_flash);
 
             // THE KRAKEN!
             float emerge = smoothstep(51.6f, 53.6f, t);
@@ -1905,11 +1985,15 @@ int main(int argc, char** argv) {
                 cv.draw_thick_line(bx, by, bx + 3.2f*sc, by + flap, 0.9f, {0.08f, 0.04f, 0.08f}, 0.9f);
             }
 
-            // Black Pearl sailing peacefully into the sunset horizon!
-            float px = lerpf(W * 0.26f, W * 0.54f, u);
+            // Black Pearl sailing peacefully into the sunset horizon on gentle Caribbean swells!
+            float px_base = lerpf(W * 0.26f, W * 0.54f, u);
             float psc = lerpf(1.10f, 0.62f, u) * sc;
-            float py = hor + lerpf(9.0f, 1.5f, u) * sc + std::sin(t * 1.6f) * 1.0f;
-            draw_galleon(cv, px, py, psc, std::sin(t * 1.2f) * 0.025f, 1.0f, SHIP_SILHOUETTE, t, green_flash * 0.4f);
+            float calm_amp = lerpf(1.6f, 0.7f, u) * sc;
+            act6_pearl.update(px_base, sc, psc, 1.0f, t, dt,
+                              hor + lerpf(10.0f, 2.2f, u) * sc, calm_amp, 12.0f, 0.3f,
+                              0.8f, 6.5f, 3.8f, 5.5f, 3.2f, 0.75f, 0.07f, 4.0f, 0.15f);
+            draw_galleon(cv, px_base + act6_pearl.surge_x * sc, act6_pearl.y, psc,
+                         act6_pearl.pitch, 1.0f, SHIP_SILHOUETTE, t, green_flash * 0.4f);
 
             float cap_a = smoothstep(68.2f, 69.4f, t) * (1.0f - smoothstep(74.8f, 76.2f, t));
             draw_text_centered(cv, "NOW... BRING ME THAT HORIZON.", H * 0.16f, std::max(1, int(std::round(W / 155.0f))),
