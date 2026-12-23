@@ -1306,38 +1306,68 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
             return {cx + (u * ca - sv * sa) * sc, cy + 4.4f * sc + (u * sa + sv * ca) * sc};
         };
 
-        std::vector<std::pair<float,float>> outline = {
-            pt(-23.5f, -2.0f), pt(18.0f, -2.4f), pt(27.2f, 0.0f),
-            pt(19.2f,   2.5f), pt(-23.5f, 1.8f)
-        };
-        std::vector<std::pair<float,float>> spine_half = {
-            pt(-23.2f, -1.6f), pt(17.8f, -2.0f), pt(26.5f, 0.0f),
-            pt(-23.2f,  0.0f)
-        };
-        std::vector<std::pair<float,float>> edge_half = {
-            pt(-23.2f,  0.0f), pt(26.5f, 0.0f),
-            pt(19.0f,   2.15f), pt(-23.2f, 1.45f)
-        };
-        cv.fill_poly(outline,    {0.02f, 0.02f, 0.04f}, alpha * 0.72f);
-        cv.fill_poly(spine_half, steel_dark, alpha * 0.96f);
-        cv.fill_poly(edge_half,  steel_mid,  alpha * 0.98f);
-
-        // Recessed fuller groove along blade flat
-        auto fl0 = pt(-20.0f, -0.78f), fl1 = pt(18.5f, -0.75f);
-        cv.draw_thick_line(fl0.first, fl0.second, fl1.first, fl1.second, 0.65f * sc,
-                           {0.05f, 0.07f, 0.11f}, alpha * 0.50f);
-
-        // Smooth edge bevel highlight with subtle moving sheen
+        // Per-pixel SDF anti-aliased forged cutlass blade (zero polygon aliasing/flicker!)
         float glint_u = -18.0f + std::fmod(t * 20.0f + (side > 0 ? 18.0f : 0.0f), 46.0f);
-        for (int k = 0; k < 8; ++k) {
-            float u0 = -22.0f + k * 6.0f;
-            float u1 = std::min(26.2f, u0 + 6.1f);
-            auto v_of = [](float u) { return (u < 18.5f) ? 1.55f : lerpf(1.9f, 0.08f, (u - 18.5f) / 8.0f); };
-            auto e0 = pt(u0, v_of(u0)), e1 = pt(u1, v_of(u1));
-            float sh = std::exp(-std::pow((u0 - glint_u) / 6.0f, 2.0f));
-            Color ec = lerp_col(steel_edge * 0.72f, {1.0f, 1.0f, 1.0f}, sh);
-            cv.draw_thick_line(e0.first, e0.second, e1.first, e1.second, (0.70f + sh * 0.38f) * sc,
-                               ec, alpha * (0.72f + sh * 0.28f));
+        const float b_aa = std::max(0.75f / std::max(0.5f, sc), 0.22f);
+        float bcx = cx, bcy = cy + 4.4f * sc;
+        int bx0 = std::max(0, int(cx - 28.0f * sc));
+        int bx1 = std::min(cv.W - 1, int(cx + 28.0f * sc));
+        int by0 = std::max(0, int(bcy - 22.0f * sc));
+        int by1 = std::min(cv.H - 1, int(bcy + 22.0f * sc));
+        for (int y = by0; y <= by1; ++y) {
+            float py = (y + 0.5f - bcy) / sc;
+            for (int x = bx0; x <= bx1; ++x) {
+                float px = (x + 0.5f - bcx) / sc;
+                // Inverse transform into blade local (u, v) space matching pt()
+                float u = px * ca + py * sa;
+                if (u < -24.2f || u > 27.6f) continue;
+                float v = (-px * sa + py * ca) * float(side);
+                if (std::fabs(v) > 3.2f) continue;
+
+                // Smooth blade spine (v_top < 0) and cutting belly/tip taper (v_bot > 0)
+                float v_top, v_bot;
+                if (u <= 18.0f) {
+                    float f = clampf((u + 23.2f) / 41.2f, 0.0f, 1.0f);
+                    v_top = lerpf(-1.60f, -2.02f, f);
+                    v_bot = lerpf( 1.48f,  2.18f, f);
+                } else {
+                    float f = clampf((u - 18.0f) / 8.8f, 0.0f, 1.0f);
+                    v_top = lerpf(-2.02f,  0.0f, f * f);
+                    v_bot = lerpf( 2.18f,  0.0f, std::pow(f, 1.15f));
+                }
+                float d_u = std::max(-23.2f - u, u - 26.8f);
+                float d_v = std::max(v_top - v, v - v_bot);
+                float d_blade = std::max(d_u, d_v);
+                if (d_blade > b_aa + 0.58f) continue;
+
+                // Soft dark forged contour halo fading continuously (zero seam pop!)
+                float b_cov = 1.0f - smoothstep(-b_aa, b_aa, d_blade);
+                float out_cov = 1.0f - smoothstep(0.0f, 0.62f, d_blade);
+                float sh_a = out_cov * (1.0f - b_cov) * 0.68f * alpha;
+                if (sh_a > 0.001f) cv.blend_px(x, y, {0.02f, 0.02f, 0.04f}, sh_a);
+                if (b_cov <= 0.001f) continue;
+
+                // Smooth bevel across blade spine -> fuller groove -> razor cutting edge
+                float bevel_t = smoothstep(-0.32f, 0.36f, v);
+                Color col = lerp_col(steel_dark, steel_mid, bevel_t);
+                // Recessed blood-fuller groove along upper spine flat
+                if (u > -20.5f && u < 18.8f) {
+                    float f_dist = std::fabs(v + 0.78f);
+                    float f_end  = smoothstep(-20.5f, -18.5f, u) * (1.0f - smoothstep(16.8f, 18.8f, u));
+                    float fuller = (1.0f - smoothstep(0.14f, 0.42f, f_dist)) * f_end;
+                    col = lerp_col(col, {0.06f, 0.08f, 0.12f}, fuller * 0.58f);
+                }
+                // Razor-bright cutting edge bevel + sweeping specular glint
+                float edge_d = v_bot - v;
+                float edge_band = (1.0f - smoothstep(0.12f, 0.72f, edge_d)) * smoothstep(-22.5f, -20.5f, u);
+                float sh = std::exp(-std::pow((u - glint_u) / 6.0f, 2.0f));
+                Color ec = lerp_col(steel_edge * 0.78f, {1.0f, 1.0f, 1.0f}, sh);
+                col = lerp_col(col, ec, edge_band * (0.72f + 0.28f * sh));
+                // Sweeping glint wash across the beveled steel flat
+                col = col + Color{0.92f, 0.96f, 1.0f} * (sh * 0.24f * (0.4f + 0.6f * bevel_t));
+
+                cv.blend_px(x, y, col, b_cov * alpha);
+            }
         }
 
         // Brass guard shell, knuckle-bow, ribbed leather grip & faceted pommel
@@ -1462,10 +1492,11 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
         float orb_dip = (de < 1.3f) ? -(1.3f - std::max(-0.5f, de)) * 1.25f : 0.0f;
         float dn = nose_sdf(lx, ly);
         float nos_dip = (dn < 0.8f) ? -(0.8f - std::max(-0.3f, dn)) * 1.10f : 0.0f;
-        // Sculpted gentle rounded relief on the classic teeth blocks (wide, low-freq -> ZERO flicker!)
+        // Smoothly windowed tooth relief (zero hard step at ly=7.4 / 12.8 / |lx|=6.2!)
         float dt = tooth_gap_sdf(lx, ly);
-        float tooth_bump = (ly > 7.4f && ly < 12.8f && ax < 6.2f)
-                         ? clampf(dt * 0.85f, -0.8f, 0.55f) : 0.0f;
+        float t_win = smoothstep(7.0f, 8.2f, ly) * (1.0f - smoothstep(12.0f, 13.1f, ly))
+                    * (1.0f - smoothstep(5.4f, 6.4f, ax));
+        float tooth_bump = t_win * clampf(dt * 0.72f, -0.65f, 0.45f);
         // Subtle wide-scale bone texture (low frequency so it never sparkles on movement!)
         float grain = (vnoise2(lx * 0.28f + 11.3f, ly * 0.28f + 7.1f) - 0.5f) * 0.28f;
         return dome + brow + cheek - hollow + orb_dip + nos_dip + tooth_bump + grain;
@@ -1561,10 +1592,14 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
                 float gap_cov = 1.0f - smoothstep(-t_aa, t_aa, d_tooth);
                 Color gap_c = {0.03f, 0.02f, 0.035f};
                 col = lerp_col(col, gap_c, gap_cov * (1.0f - band_cov));
-            } else if (ly > 7.4f && ly < 12.8f && ax < 6.2f) {
-                // Gentle enamel polish on each solid tooth face
-                float en_edge = smoothstep(0.0f, 0.9f, d_tooth);
-                col = col * (0.82f + 0.22f * en_edge);
+            } else {
+                // Smoothly windowed enamel polish (eliminates hard row pop at ly=7.4!)
+                float e_win = smoothstep(7.0f, 8.2f, ly) * (1.0f - smoothstep(12.0f, 13.1f, ly))
+                            * (1.0f - smoothstep(5.4f, 6.4f, ax));
+                if (e_win > 0.001f) {
+                    float en_edge = smoothstep(0.0f, 0.9f, d_tooth);
+                    col = col * (1.0f + e_win * (-0.18f + 0.22f * en_edge));
+                }
             }
 
             // Smooth AA blend of the BIG hollow nasal cavity
