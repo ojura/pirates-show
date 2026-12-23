@@ -1358,7 +1358,7 @@ int main(int argc, char** argv) {
         // ACT 2 (11.5 - 24.5s): HOIST THE COLOURS — THE BLACK PEARL IN A STORM
         // =====================================================================
         else if (t < 24.5f) {
-            act_title = "ACT II : HOIST THE COLOURS - THE BLACK PEARL";
+            act_title = "ACT II : HOIST THE COLOURS";
             float l1 = lightning_at(14.0f), l2 = lightning_at(18.5f), l3 = lightning_at(22.2f);
             float l_flash = std::max({l1, l2, l3});
             if (l_flash > 0.72f) shake = std::max(shake, 1.8f);
@@ -1455,7 +1455,7 @@ int main(int argc, char** argv) {
         // ACT 3 (24.5 - 36.5s): THE AZTEC CURSE — ISLA DE MUERTA
         // =====================================================================
         else if (t < 36.5f) {
-            act_title = "ACT III : THE CURSE OF ISLA DE MUERTA";
+            act_title = "ACT III : ISLA DE MUERTA";
             float curse = smoothstep(29.7f, 30.8f, t); // Moonlight snaps on at 30.0s!
             if (t >= 29.95f && t < 30.08f) { flash_white = 0.65f; shake = 2.2f; }
 
@@ -1535,7 +1535,7 @@ int main(int argc, char** argv) {
         // ACT 4 (36.5 - 51.5s): BROADSIDE! — BLACK PEARL VS FLYING DUTCHMAN
         // =====================================================================
         else if (t < 51.5f) {
-            act_title = "ACT IV : BROADSIDE! BLACK PEARL VS FLYING DUTCHMAN";
+            act_title = "ACT IV : PEARL VS DUTCHMAN";
             float hor = H * 0.56f;
 
             // Fiery battle sky lit by cannon glow
@@ -1747,7 +1747,7 @@ int main(int argc, char** argv) {
         // ACT 6 (65.5 - 76.5s): THE GREEN FLASH — CARIBBEAN SUNSET HORIZON
         // =====================================================================
         else if (t < 76.5f) {
-            act_title = "ACT VI : BRING ME THAT HORIZON - THE GREEN FLASH";
+            act_title = "ACT VI : THE GREEN FLASH";
             float u = (t - 65.5f) / 11.0f;
             float hor = H * 0.58f;
 
@@ -1908,12 +1908,18 @@ int main(int argc, char** argv) {
                 full_cv.set_px(x, 10,  {0.22f, 0.17f, 0.07f});
                 full_cv.set_px(x, 165, {0.22f, 0.17f, 0.07f});
             }
-            // Top HUD bar: Act Title + Timestamp / FPS
-            draw_text_at(full_cv, act_title, 4, 2, 1, {0.96f, 0.78f, 0.28f});
+            // Top HUD bar: Act Title + Timestamp / FPS (with collision guard)
             char r_hud[64];
-            std::snprintf(r_hud, sizeof(r_hud), "%02d:%02d / 01:26  60 FPS", int(t)/60, int(t)%60);
-            int rw = int(std::strlen(r_hud)) * 6;
-            draw_text_at(full_cv, r_hud, 316 - rw, 2, 1, {0.59f, 0.69f, 0.80f});
+            std::snprintf(r_hud, sizeof(r_hud), "%02d:%02d / 01:26 60FPS", int(t)/60, int(t)%60);
+            int rw = int(std::strlen(r_hud)) * 6 - 1;
+            int r_x = 316 - rw;
+            int max_left_chars = std::max(4, (r_x - 10 - 4) / 6);
+            std::string left_hud = act_title;
+            if (int(left_hud.size()) > max_left_chars) {
+                left_hud = left_hud.substr(0, size_t(std::max(1, max_left_chars - 3))) + "...";
+            }
+            draw_text_at(full_cv, left_hud, 4, 2, 1, {0.96f, 0.78f, 0.28f});
+            draw_text_at(full_cv, r_hud, r_x, 2, 1, {0.59f, 0.69f, 0.80f});
 
             // Bottom HUD bar row 1 (y=167..173): Live 24-Band Audio Spectrum
             draw_text_at(full_cv, "AUDIO", 4, 167, 1, {0.55f, 0.63f, 0.73f});
