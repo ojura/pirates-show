@@ -283,6 +283,26 @@ static const uint8_t* get_glyph(char ch) {
     return BLANK;
 }
 
+static void draw_text_at(Canvas& cv, const std::string& text, int x0, int y0, int scale,
+                         const Color& col, float alpha = 1.0f) {
+    int char_w = 6 * scale;
+    for (size_t idx = 0; idx < text.size(); ++idx) {
+        const uint8_t* g = get_glyph(text[idx]);
+        int gx = x0 + int(idx) * char_w;
+        for (int r = 0; r < 7; ++r) {
+            uint8_t row = g[r];
+            if (!row) continue;
+            for (int c = 0; c < 5; ++c) {
+                if (row & (1 << (4 - c))) {
+                    for (int sy = 0; sy < scale; ++sy)
+                        for (int sx = 0; sx < scale; ++sx)
+                            cv.blend_px(gx + c*scale + sx, y0 + r*scale + sy, col, alpha);
+                }
+            }
+        }
+    }
+}
+
 static void draw_text_line(Canvas& cv, const std::string& text, float cy, int scale,
                            const Color& top_col, const Color& bot_col, float alpha) {
     int char_w = 6 * scale;
@@ -1093,13 +1113,20 @@ int main(int argc, char** argv) {
     std::signal(SIGCHLD, SIG_IGN);
 
     std::string wav_path = (argc > 1) ? argv[1] : "/tmp/pirates_show/soundtrack.wav";
-    bool no_audio = (argc > 2 && std::string(argv[2]) == "--no-audio");
+    bool no_audio = false;
+    bool render_raw = false;
+    int raw_fps = 60;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--no-audio") no_audio = true;
+        else if (a == "--render-raw") { render_raw = true; no_audio = true; }
+    }
 
     AudioAnalyzer audio;
     audio.load(wav_path);
 
     TermGuard term;
-    term.enable();
+    if (!render_raw) term.enable();
 
     auto get_size = []() -> std::pair<int,int> {
         winsize ws{};
@@ -1109,9 +1136,21 @@ int main(int argc, char** argv) {
         return {140, 42};
     };
 
-    auto [cols, rows] = get_size();
+    int cols = 140, rows = 42;
     Canvas cv;
-    cv.resize(cols, (rows - 3) * 2);
+    Canvas full_cv;
+    std::vector<uint8_t> raw_rgb;
+    if (render_raw) {
+        // 320x180 exact 16:9 (scales x6 cleanly to 1920x1080)
+        // Top HUD: 11px, Main Scene: 154px, Bottom HUD: 15px
+        cv.resize(320, 154);
+        full_cv.resize(320, 180);
+        raw_rgb.resize(320 * 180 * 3);
+    } else {
+        auto sz = get_size();
+        cols = sz.first; rows = sz.second;
+        cv.resize(cols, (rows - 3) * 2);
+    }
 
     // Launch audio player cleanly in background
     if (!no_audio) {
@@ -1159,49 +1198,59 @@ int main(int argc, char** argv) {
     float flash_white = 0.0f;
     std::array<float, 24> smooth_bands{};
 
+    int raw_frame = 0;
+    const int total_raw_frames = int(TOTAL_DUR * raw_fps);
     while (!g_quit) {
         auto now = std::chrono::steady_clock::now();
-        float t = std::chrono::duration<float>(now - t_origin).count();
-        float dt = clampf(std::chrono::duration<float>(now - t_prev).count(), 0.001f, 0.05f);
-        t_prev = now;
-        fps_smooth = lerpf(fps_smooth, 1.0f / dt, 0.08f);
+        float t = 0.0f, dt = 1.0f / float(raw_fps);
+        if (render_raw) {
+            if (raw_frame >= total_raw_frames) break;
+            t = float(raw_frame) / float(raw_fps);
+            fps_smooth = float(raw_fps);
+            ++raw_frame;
+        } else {
+            t = std::chrono::duration<float>(now - t_origin).count();
+            dt = clampf(std::chrono::duration<float>(now - t_prev).count(), 0.001f, 0.05f);
+            t_prev = now;
+            fps_smooth = lerpf(fps_smooth, 1.0f / dt, 0.08f);
 
-        if (g_resized) {
-            g_resized = 0;
-            auto sz = get_size();
-            cols = sz.first; rows = sz.second;
-            cv.resize(cols, (rows - 3) * 2);
-        }
-
-        // Check keyboard input via poll() without setting O_NONBLOCK on shared PTY fd
-        char ch = 0;
-        auto has_key = []() {
-            pollfd pfd{STDIN_FILENO, POLLIN, 0};
-            return poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN);
-        };
-        while (has_key() && read(STDIN_FILENO, &ch, 1) == 1) {
-            if (ch == 'q' || ch == 'Q' || ch == 27 || ch == 3) {
-                g_quit = 1;
-            } else if (ch == ' ') {
-                // Interactive bonus cannonball/firework blast!
-                shake = std::max(shake, 3.2f);
-                flash_white = std::max(flash_white, 0.45f);
-                if (!no_audio) {
-                    pid_t sfx = fork();
-                    if (sfx == 0) {
-                        int dn = open("/dev/null", O_RDWR);
-                        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
-                        execlp("pw-play", "pw-play", "/tmp/pirates_show/cannon_sfx.wav", (char*)nullptr);
-                        _exit(0);
-                    }
-                }
-                ps.explode(cv.W * rng.range(0.25f, 0.75f), cv.H * rng.range(0.25f, 0.65f),
-                           95, 55.0f, {1.0f, 0.94f, 0.45f}, {1.0f, 0.22f, 0.05f}, 24.0f);
-            } else if (t > TOTAL_DUR - 1.5f) {
-                g_quit = 1;
+            if (g_resized) {
+                g_resized = 0;
+                auto sz = get_size();
+                cols = sz.first; rows = sz.second;
+                cv.resize(cols, (rows - 3) * 2);
             }
+
+            // Check keyboard input via poll() without setting O_NONBLOCK on shared PTY fd
+            char ch = 0;
+            auto has_key = []() {
+                pollfd pfd{STDIN_FILENO, POLLIN, 0};
+                return poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN);
+            };
+            while (has_key() && read(STDIN_FILENO, &ch, 1) == 1) {
+                if (ch == 'q' || ch == 'Q' || ch == 27 || ch == 3) {
+                    g_quit = 1;
+                } else if (ch == ' ') {
+                    // Interactive bonus cannonball/firework blast!
+                    shake = std::max(shake, 3.2f);
+                    flash_white = std::max(flash_white, 0.45f);
+                    if (!no_audio) {
+                        pid_t sfx = fork();
+                        if (sfx == 0) {
+                            int dn = open("/dev/null", O_RDWR);
+                            if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
+                            execlp("pw-play", "pw-play", "/tmp/pirates_show/cannon_sfx.wav", (char*)nullptr);
+                            _exit(0);
+                        }
+                    }
+                    ps.explode(cv.W * rng.range(0.25f, 0.75f), cv.H * rng.range(0.25f, 0.65f),
+                               95, 55.0f, {1.0f, 0.94f, 0.45f}, {1.0f, 0.22f, 0.05f}, 24.0f);
+                } else if (t > TOTAL_DUR - 1.5f) {
+                    g_quit = 1;
+                }
+            }
+            if (t > TOTAL_DUR + 2.5f) break;
         }
-        if (t > TOTAL_DUR + 2.5f) break;
 
         // Sample real-time audio spectrum!
         std::array<float, 24> raw_bands{};
@@ -1843,6 +1892,71 @@ int main(int argc, char** argv) {
                 cv.g[i] = lerpf(cv.g[i], 0.97f, fw);
                 cv.b[i] = lerpf(cv.b[i], 0.92f, fw);
             }
+        }
+
+        if (render_raw) {
+            full_cv.clear({0.031f, 0.039f, 0.063f});
+            // Copy 320x154 main canvas into rows 11..164
+            for (int y = 0; y < cv.H; ++y) {
+                size_t src = size_t(y) * cv.W;
+                size_t dst = size_t(y + 11) * full_cv.W;
+                std::memcpy(&full_cv.r[dst], &cv.r[src], size_t(cv.W) * sizeof(float));
+                std::memcpy(&full_cv.g[dst], &cv.g[src], size_t(cv.W) * sizeof(float));
+                std::memcpy(&full_cv.b[dst], &cv.b[src], size_t(cv.W) * sizeof(float));
+            }
+            // Subtle gold divider lines separating HUD from viewport
+            for (int x = 0; x < 320; ++x) {
+                full_cv.set_px(x, 10,  {0.22f, 0.17f, 0.07f});
+                full_cv.set_px(x, 165, {0.22f, 0.17f, 0.07f});
+            }
+            // Top HUD bar: Act Title + Timestamp / FPS
+            draw_text_at(full_cv, act_title, 4, 2, 1, {0.96f, 0.78f, 0.28f});
+            char r_hud[64];
+            std::snprintf(r_hud, sizeof(r_hud), "%02d:%02d / 01:26  60 FPS", int(t)/60, int(t)%60);
+            int rw = int(std::strlen(r_hud)) * 6;
+            draw_text_at(full_cv, r_hud, 316 - rw, 2, 1, {0.59f, 0.69f, 0.80f});
+
+            // Bottom HUD bar row 1 (y=167..173): Live 24-Band Audio Spectrum
+            draw_text_at(full_cv, "AUDIO", 4, 167, 1, {0.55f, 0.63f, 0.73f});
+            for (int b = 0; b < 24; ++b) {
+                float v = clampf(smooth_bands[b], 0.0f, 1.0f);
+                int bh = int(std::round(v * 7.0f));
+                int bx0 = 40 + b * 11;
+                for (int dy = 0; dy < 7; ++dy) {
+                    int py = 173 - dy;
+                    Color bc = (dy < bh)
+                        ? Color{lerpf(0.22f, 1.0f, float(dy)/6.0f), lerpf(0.60f, 0.88f, 1.0f - float(dy)/10.0f), lerpf(0.88f, 0.14f, float(dy)/6.0f)}
+                        : Color{0.07f, 0.09f, 0.14f};
+                    for (int dx = 0; dx < 9; ++dx) full_cv.set_px(bx0 + dx, py, bc);
+                }
+            }
+            // Bottom HUD bar row 2 (y=176..178): Voyage Progress Bar
+            int pb_x0 = 4, pb_w = 312;
+            int filled = int(clampf(t / TOTAL_DUR, 0.0f, 1.0f) * pb_w);
+            for (int i = 0; i < pb_w; ++i) {
+                Color pc = (i < filled) ? Color{0.96f, 0.78f, 0.28f}
+                         : (i == filled || i == filled + 1) ? Color{1.0f, 1.0f, 1.0f}
+                         : Color{0.14f, 0.17f, 0.23f};
+                full_cv.set_px(pb_x0 + i, 176, pc);
+                full_cv.set_px(pb_x0 + i, 177, pc);
+            }
+
+            // Pack to RGB24 and write to stdout
+            const size_t npx = size_t(full_cv.W) * size_t(full_cv.H);
+            for (size_t i = 0; i < npx; ++i) {
+                raw_rgb[3*i + 0] = to_u8(full_cv.r[i]);
+                raw_rgb[3*i + 1] = to_u8(full_cv.g[i]);
+                raw_rgb[3*i + 2] = to_u8(full_cv.b[i]);
+            }
+            const uint8_t* ptr = raw_rgb.data();
+            size_t left = raw_rgb.size();
+            while (left > 0) {
+                ssize_t wr = write(STDOUT_FILENO, ptr, left);
+                if (wr > 0) { ptr += wr; left -= size_t(wr); }
+                else if (wr < 0 && errno == EINTR) continue;
+                else { g_quit = 1; break; }
+            }
+            continue;
         }
 
         // =====================================================================
