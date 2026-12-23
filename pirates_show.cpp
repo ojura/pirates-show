@@ -465,7 +465,43 @@ struct AudioAnalyzer {
     }
 };
 
-// AAA Particle & Hydrodynamic Splash System
+// Fast Aperiodic 2D Value Noise & Rotated Fluid FBM (zero periodic grid or honeycomb artifacts)
+static inline float hash2i_f(int x, int y) {
+    uint32_t h = uint32_t(x) * 374761393u + uint32_t(y) * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= (h >> 16);
+    return float(h & 0x00FFFFFFu) * (1.0f / 16777215.0f);
+}
+
+static inline float vnoise2(float x, float y) {
+    int ix = int(std::floor(x));
+    int iy = int(std::floor(y));
+    float fx = x - float(ix);
+    float fy = y - float(iy);
+    // Quintic C2 curve removes all derivative seams between lattice cells
+    float ux = fx * fx * fx * (fx * (fx * 6.0f - 15.0f) + 10.0f);
+    float uy = fy * fy * fy * (fy * (fy * 6.0f - 15.0f) + 10.0f);
+    float n00 = hash2i_f(ix,     iy);
+    float n10 = hash2i_f(ix + 1, iy);
+    float n01 = hash2i_f(ix,     iy + 1);
+    float n11 = hash2i_f(ix + 1, iy + 1);
+    return lerpf(lerpf(n00, n10, ux), lerpf(n01, n11, ux), uy);
+}
+
+// 3-octave incommensurately rotated FBM for organic, non-repeating ocean swells & foam streamers
+static inline float sea_fbm3(float x, float y) {
+    float v = 0.54f * vnoise2(x, y);
+    // Rotate ~36.8 deg & scale by ~2.02 between octaves so axes never align
+    float x1 = 1.62f * x - 1.21f * y + 17.3f;
+    float y1 = 1.21f * x + 1.62f * y + 31.7f;
+    v += 0.30f * vnoise2(x1, y1);
+    float x2 = 1.62f * x1 - 1.21f * y1 - 23.1f;
+    float y2 = 1.21f * x1 + 1.62f * y1 + 11.9f;
+    v += 0.16f * vnoise2(x2, y2);
+    return v;
+}
+
+// AAA Particle & Hydrodynamic Splash System with Depth-Plane Sorting
 struct Particle {
     float x, y, vx, vy;
     float life, max_life;
@@ -475,42 +511,44 @@ struct Particle {
     float gravity;
     float drag;      // aerodynamic deceleration (turns fast jets into drifting mist)
     float stretch;   // velocity-aligned fluid streak factor (0 = round, >0 = liquid jet/droplet)
-    float water_y;   // >0 enables water-surface collision/foam skittering instead of falling forever
+    float water_y;   // >0 enables water-surface collision/foam skittering
+    int   z_layer;   // 0 = behind mid/ship occluders, 1 = midground/ship plane, 2 = front plane, 3 = closest overlay
 };
 
 struct ParticleSystem {
     std::vector<Particle> ps;
     Rng rng;
+    int default_layer = 2;
     ParticleSystem() : rng(777123u) { ps.reserve(9500); }
 
     void spawn(float x, float y, float vx, float vy, float life, float sz, const Color& c,
-               bool add = true, float grav = 0.0f, float drag = 0.0f, float stretch = 0.0f, float water_y = -1.0f) {
+               bool add = true, float grav = 0.0f, float drag = 0.0f, float stretch = 0.0f,
+               float water_y = -1.0f, int z_layer = -1) {
         if (ps.size() >= 9000) return;
-        ps.push_back({x, y, vx, vy, life, life, sz, c, add, grav, drag, stretch, water_y});
+        int zl = (z_layer >= 0) ? z_layer : default_layer;
+        ps.push_back({x, y, vx, vy, life, life, sz, c, add, grav, drag, stretch, water_y, zl});
     }
 
-    void explode(float x, float y, int count, float speed, const Color& c1, const Color& c2, float grav = 28.0f) {
+    void explode(float x, float y, int count, float speed, const Color& c1, const Color& c2,
+                 float grav = 28.0f, int z_layer = -1) {
         for (int i = 0; i < count; ++i) {
             float a = rng.range(0.0f, 2.0f * PI);
             float sp = speed * rng.range(0.25f, 1.25f);
             Color c = lerp_col(c1, c2, rng.frand());
             spawn(x, y, std::cos(a)*sp, std::sin(a)*sp - speed*0.25f,
-                  rng.range(0.35f, 1.15f), rng.range(0.8f, 2.5f), c, true, grav, 1.1f, 0.018f, -1.0f);
+                  rng.range(0.35f, 1.15f), rng.range(0.8f, 2.5f), c, true, grav, 1.1f, 0.018f, -1.0f, z_layer);
         }
     }
 
-    // Multi-stage hydrodynamic water impact geyser:
-    // 1) Towering central whitewater plume jet, 2) Parabolic V-crown spray sheet,
-    // 3) High-drag atomized sea mist, 4) Skittering surface foam boil
+    // Multi-stage hydrodynamic water impact geyser
     void hydro_splash(float x, float y, int count, float power, float sc = 1.9f,
-                      const Color& tint = {0.74f, 0.91f, 0.98f}, float wind_vx = -12.0f) {
+                      const Color& tint = {0.74f, 0.91f, 0.98f}, float wind_vx = -12.0f, int z_layer = 1) {
         int n_core  = std::max(6, int(count * 0.34f));
         int n_crown = std::max(8, int(count * 0.38f));
         int n_mist  = std::max(5, int(count * 0.16f));
         int n_boil  = std::max(4, count - n_core - n_crown - n_mist);
         Color pure_white = {0.97f, 0.99f, 1.0f};
 
-        // 1) Dense vertical core column shooting skyward
         for (int i = 0; i < n_core; ++i) {
             float u = float(i) / std::max(1, n_core - 1);
             float vx = rng.range(-0.11f, 0.11f) * power + wind_vx * 0.15f;
@@ -518,9 +556,8 @@ struct ParticleSystem {
             Color c = lerp_col(tint, pure_white, rng.range(0.55f, 1.0f));
             spawn(x + rng.range(-2.2f, 2.2f) * sc, y, vx, vy,
                   rng.range(0.55f, 1.25f), rng.range(1.1f, 2.4f) * (sc * 0.55f),
-                  c, false, 88.0f * (sc * 0.52f), 1.05f, 0.036f, y + rng.range(-1.0f, 3.0f) * sc);
+                  c, false, 88.0f * (sc * 0.52f), 1.05f, 0.036f, y + rng.range(-1.0f, 3.0f) * sc, z_layer);
         }
-        // 2) Crown fan sheet (crisscrossing parabolic liquid arcs)
         for (int i = 0; i < n_crown; ++i) {
             float side = (i % 2 == 0) ? -1.0f : 1.0f;
             float ang  = side * rng.range(0.22f, 0.78f);
@@ -530,38 +567,31 @@ struct ParticleSystem {
             Color c = lerp_col(tint, pure_white, rng.range(0.35f, 0.95f));
             spawn(x + side * rng.range(0.5f, 3.5f) * sc, y, vx, vy,
                   rng.range(0.50f, 1.15f), rng.range(0.85f, 1.85f) * (sc * 0.55f),
-                  c, false, 92.0f * (sc * 0.52f), 1.25f, 0.032f, y + rng.range(-0.5f, 4.0f) * sc);
+                  c, false, 92.0f * (sc * 0.52f), 1.25f, 0.032f, y + rng.range(-0.5f, 4.0f) * sc, z_layer);
         }
-        // 3) Atomized lingering sea-mist cloud sheared by storm wind
         for (int i = 0; i < n_mist; ++i) {
             float vx = rng.range(-0.35f, 0.35f) * power + wind_vx * rng.range(0.6f, 1.3f);
             float vy = -power * rng.range(0.25f, 0.75f);
             Color c = lerp_col(tint, pure_white, 0.65f);
             spawn(x + rng.range(-3.5f, 3.5f) * sc, y - rng.range(0.0f, 3.0f) * sc, vx, vy,
                   rng.range(0.75f, 1.65f), rng.range(1.6f, 3.2f) * (sc * 0.55f),
-                  c, false, 18.0f * (sc * 0.52f), 3.4f, 0.008f, -1.0f);
+                  c, false, 18.0f * (sc * 0.52f), 3.4f, 0.008f, -1.0f, z_layer);
         }
-        // 4) Outward-skittering waterline foam boil
         for (int i = 0; i < n_boil; ++i) {
             float side = (i % 2 == 0) ? -1.0f : 1.0f;
             float vx = side * power * rng.range(0.18f, 0.62f) + wind_vx * 0.2f;
             float vy = -power * rng.range(0.04f, 0.18f);
             spawn(x + side * rng.range(1.0f, 4.5f) * sc, y + rng.range(-0.6f, 1.2f) * sc, vx, vy,
                   rng.range(0.45f, 1.05f), rng.range(1.2f, 2.3f) * (sc * 0.55f),
-                  pure_white, false, 24.0f * (sc * 0.52f), 3.8f, 0.022f, y + 0.5f * sc);
+                  pure_white, false, 24.0f * (sc * 0.52f), 3.8f, 0.022f, y + 0.5f * sc, z_layer);
         }
-    }
-
-    // Backwards-compatible wrapper upgraded to full hydrodynamic splash
-    void splash(float x, float y, int count, float power) {
-        hydro_splash(x, y, count, power, 1.92f);
     }
 
     // Continuous hull bow-wave curl, waterline foam wake & explosive bow-slam whitewater sheets!
     void emit_hull_hydrodynamics(float ship_x, float ship_y, float pitch, float vy, float vpitch,
                                  float dir, float ship_sc, float sc, float water_y_bow,
                                  float storm_int, float wind_vx,
-                                 const Color& tint = {0.76f, 0.91f, 0.98f}) {
+                                 const Color& tint = {0.76f, 0.91f, 0.98f}, int z_layer = 1) {
         float cp = std::cos(pitch), sp = std::sin(pitch);
         float bow_x   = ship_x + cp * (22.5f * ship_sc * dir);
         float bow_y   = ship_y + sp * (22.5f * ship_sc * dir) + 2.2f * ship_sc;
@@ -578,7 +608,7 @@ struct ParticleSystem {
             spawn(bow_x + rng.range(-1.8f, 1.2f) * sc, std::min(bow_y, water_y_bow + 1.5f * sc),
                   vx, vy_p, rng.range(0.38f, 0.85f), rng.range(0.85f, 1.75f) * (sc * 0.55f),
                   lerp_col(tint, white, rng.range(0.45f, 0.95f)), false,
-                  82.0f * (sc * 0.52f), 1.6f, 0.030f, water_y_bow + 2.5f * sc);
+                  82.0f * (sc * 0.52f), 1.6f, 0.030f, water_y_bow + 2.5f * sc, z_layer);
         }
 
         // 2) Churning turbulent foam ribbon & bubbles streaming along the hull waterline to the stern
@@ -588,7 +618,7 @@ struct ParticleSystem {
             float hy = lerpf(stern_y, bow_y, u) + rng.range(0.4f, 2.2f) * sc;
             spawn(hx, hy, -dir * rng.range(10.0f, 26.0f) + wind_vx * 0.25f, rng.range(-3.0f, 2.0f),
                   rng.range(0.35f, 0.85f), rng.range(0.8f, 1.8f) * (sc * 0.52f),
-                  lerp_col(tint, white, 0.65f), false, 4.0f, 3.2f, 0.025f, -1.0f);
+                  lerp_col(tint, white, 0.65f), false, 4.0f, 3.2f, 0.025f, -1.0f, z_layer);
         }
 
         // 3) Explosive Bow-Slam Whitewater Sheet when the bow plunges hard into an oncoming wave!
@@ -598,7 +628,6 @@ struct ParticleSystem {
             int burst_n = std::max(3, int(std::round(11.0f * slam_strength)));
             float pwr   = (34.0f + 44.0f * slam_strength) * (sc * 0.55f);
             for (int i = 0; i < burst_n; ++i) {
-                // Arcing fan of liquid sheets thrown forward AND swept back over the forecastle deck!
                 float fan = rng.range(-1.15f, 0.65f);
                 float vx  = dir * fan * pwr * 0.78f + wind_vx * 0.45f;
                 float vy_p = -rng.range(0.55f, 1.38f) * pwr;
@@ -610,12 +639,13 @@ struct ParticleSystem {
                       lerp_col(tint, white, rng.range(0.50f, 1.0f)),
                       false, (is_mist ? 22.0f : 88.0f) * (sc * 0.52f),
                       is_mist ? 3.1f : 1.15f, is_mist ? 0.008f : 0.034f,
-                      is_mist ? -1.0f : (water_y_bow + 3.0f * sc));
+                      is_mist ? -1.0f : (water_y_bow + 3.0f * sc), z_layer);
             }
         }
     }
 
-    void update_and_draw(Canvas& cv, float dt) {
+    // Step physics once per frame
+    void update(float dt) {
         size_t w = 0;
         for (size_t i = 0; i < ps.size(); ++i) {
             Particle& p = ps[i];
@@ -631,7 +661,6 @@ struct ParticleSystem {
             p.x  += p.vx * dt;
             p.y  += p.vy * dt;
 
-            // Hydrodynamic water-surface interaction: falling spray droplets skitter & foam on impact!
             if (p.water_y > 0.0f && p.vy > 0.0f && p.y >= p.water_y) {
                 p.y = p.water_y;
                 p.vy = -p.vy * 0.16f;
@@ -641,16 +670,22 @@ struct ParticleSystem {
                 p.life = std::min(p.life, 0.22f);
                 p.size *= 1.25f;
             }
+            ps[w++] = p;
+        }
+        ps.resize(w);
+    }
 
+    // Render only particles assigned to a specific depth plane (0..3)
+    void draw_layer(Canvas& cv, int target_layer) const {
+        for (const Particle& p : ps) {
+            if (p.z_layer != target_layer) continue;
             float f = clampf(p.life / std::max(0.001f, p.max_life), 0.0f, 1.0f);
-            // Smooth fade-in on very first frames + smooth fade-out
             float alpha = f * (p.additive ? 0.88f : 0.82f);
             float rad = p.size * (0.45f + 0.55f * f);
 
             float spd = std::hypot(p.vx, p.vy);
             float tail = spd * p.stretch;
             if (tail > 1.15f && spd > 1e-3f) {
-                // Velocity-aligned fluid streak / water jet capsule!
                 float dx = (p.vx / spd) * std::min(tail, 8.5f);
                 float dy = (p.vy / spd) * std::min(tail, 8.5f);
                 cv.draw_thick_line(p.x - dx, p.y - dy, p.x, p.y,
@@ -661,51 +696,47 @@ struct ParticleSystem {
             } else {
                 cv.fill_circle(p.x, p.y, rad, p.col, alpha, p.additive);
             }
-            ps[w++] = p;
         }
-        ps.resize(w);
     }
 };
 
-// Multi-harmonic asymmetric trochoidal ocean swell with steeper wind-driven wave faces
+// Multi-harmonic asymmetric trochoidal ocean swell with subtle aperiodic chop
 static float storm_swell_scroll(float x_px, float sc, float scroll, float base_y, float amp,
                                 float phase_off, float chop = 1.0f) {
     float u = x_px / std::max(sc, 0.25f);
     float p1 = (u + scroll) * 0.042f + phase_off;
     float p2 = (u + scroll * 1.34f) * 0.071f + phase_off * 1.7f + 1.4f;
     float p3 = (u - scroll * 0.46f) * 0.145f + 0.6f;
-    float p4 = (u + scroll * 1.85f) * 0.260f + phase_off * 2.3f;
-    // Asymmetric Gerstner-like sharpening: steep forward face & sharper curling crests (min Y)
     float s1 = std::sin(p1) + 0.28f * std::cos(2.0f * p1 - 0.35f);
     float s2 = (std::sin(p2) + 0.22f * std::cos(2.0f * p2 - 0.30f)) * 0.46f;
-    float s3 = std::sin(p3) * 0.14f * chop;
-    float s4 = std::cos(p4) * 0.055f * chop;
-    return base_y + (s1 + s2 + s3 + s4) * amp;
+    // Aperiodic organic chop instead of periodic high-freq cosine ripples
+    float n_chop = (vnoise2((u + scroll * 1.2f) * 0.095f + phase_off * 4.1f, phase_off * 2.7f) - 0.5f) * 0.28f * chop;
+    float s3 = std::sin(p3) * 0.10f * chop + n_chop;
+    return base_y + (s1 + s2 + s3) * amp;
 }
 
-// Constant-speed convenience wrapper for scenes with steady wave cadence
 [[maybe_unused]] static float storm_swell(float x_px, float sc, float t, float base_y, float amp,
-                         float spd, float phase_off, float chop = 1.0f) {
+                                          float spd, float phase_off, float chop = 1.0f) {
     return storm_swell_scroll(x_px, sc, t * spd, base_y, amp, phase_off, chop);
 }
 
-// AAA Volumetric Ocean Wave Layer Renderer:
-// - 3D wave-face normal lighting (windward vs leeward slope + micro-swell ripples)
-// - Subsurface Scattering (SSS) emerald-turquoise translucency glowing through steep wave crests
-// - Procedural cellular foam lace webbing pulled diagonally down the wave back (no flat 1px dashed lines!)
-// - Breaking whitecap lip + dynamic wind-sheared spindrift spray tearing off the sharpest wave peaks!
+// AAA Volumetric Ocean Wave Layer Renderer (Aperiodic Fluid FBM — Zero Periodic Hive Grid!):
+// - Smooth 3D wave-face normal shading + perspective-stretched anisotropic fluid FBM swells
+// - Subsurface Scattering (SSS) emerald-turquoise translucency glowing inside thin upper crests
+// - Organic breaking whitecaps & wind-sheared domain-warped foam streamers
 struct WaveLayerStyle {
     Color deep_col;        // abyssal trough color
     Color body_col;        // mid-water body color
     Color sss_col;         // subsurface scattering turquoise crest glow
-    Color foam_col;        // breaking whitewater & cellular foam lace color
+    Color foam_col;        // breaking whitewater & foam streamer color
     Color sky_spec_col;    // sky / lightning / sunset reflection tint
     float sky_spec_amt;    // specular reflection intensity
-    float foam_intensity;  // 0..1 overall whitecap & foam lace coverage
+    float foam_intensity;  // 0..1 overall whitecap & foam trail coverage
     float sss_intensity;   // 0..1 subsurface crest translucency
     float layer_alpha;     // layer opacity
-    float spindrift_rate;  // >0 spawns wind-sheared spray droplets off sharp breaking crests!
+    float spindrift_rate;  // >0 spawns wind-sheared spray droplets off sharp breaking crests
     float wind_vx;         // horizontal storm wind velocity for spindrift spray
+    int   particle_layer = 2; // z_layer assigned to spawned spindrift droplets
 };
 
 static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
@@ -716,23 +747,28 @@ static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
     const int W = cv.W, H = cv.H;
     if (st.layer_alpha <= 0.005f || W <= 0 || H <= 0) return;
 
-    // Precompute exact floating-point wave profile, slope & crest sharpness across X
-    std::vector<float> wy_f(W), slope_x(W), crest_f(W);
+    // Precompute exact floating-point wave profile, smooth slope & crest sharpness across X
+    std::vector<float> wy_f(W), slope_x(W), crest_f(W), break_mod(W);
+    const float inv_sc = 1.0f / std::max(0.35f, sc);
     for (int x = 0; x < W; ++x) {
         wy_f[x] = storm_swell_scroll(float(x), sc, scroll, base_y, amp, phase_off, chop) + y_shake;
     }
     float inv_amp = 1.0f / std::max(1.0f, amp * 1.35f);
     for (int x = 0; x < W; ++x) {
-        float l = wy_f[std::max(0, x - 2)];
-        float r = wy_f[std::min(W - 1, x + 2)];
-        slope_x[x] = (r - l) * 0.25f;
-        // Second derivative (convexity at peak) + height above mean level -> true breaking crest metric!
-        float curv = (l + r - 2.0f * wy_f[x]);
+        float l4 = wy_f[std::max(0, x - 4)];
+        float r4 = wy_f[std::min(W - 1, x + 4)];
+        float l2 = wy_f[std::max(0, x - 2)];
+        float r2 = wy_f[std::min(W - 1, x + 2)];
+        slope_x[x] = (r4 - l4) * 0.125f;
+        float curv = (l2 + r2 - 2.0f * wy_f[x]);
         float elev = clampf((base_y + y_shake - wy_f[x]) * inv_amp, -1.0f, 1.4f);
-        crest_f[x] = clampf(elev * 0.78f + curv * 0.55f / std::max(0.5f, sc), 0.0f, 1.35f);
+        // Aperiodic variation along crest so whitecaps surge & break naturally instead of uniformly
+        float ux = float(x) * inv_sc;
+        float bvar = vnoise2((ux + scroll * 0.55f) * 0.055f + phase_off * 7.3f, t * 0.42f + phase_off * 3.1f);
+        break_mod[x] = 0.62f + 0.72f * bvar;
+        crest_f[x] = clampf((elev * 0.76f + curv * 0.52f * inv_sc) * break_mod[x], 0.0f, 1.40f);
     }
 
-    const float inv_sc = 1.0f / std::max(0.35f, sc);
     for (int x = 0; x < W; ++x) {
         float yf = wy_f[x];
         int wy = int(std::floor(yf));
@@ -742,66 +778,80 @@ static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
         float cr = crest_f[x];
         float ux = float(x) * inv_sc;
 
-        // Spawn wind-sheared spindrift spray tearing off the sharpest breaking wave crests!
-        if (ps && st.spindrift_rate > 0.0f && cr > 0.72f && wy > 2 && wy < H - 2) {
-            if (rng.frand() < st.spindrift_rate * (cr - 0.68f) * 0.45f) {
+        // Spawn wind-sheared spindrift spray tearing off the sharpest breaking wave crests
+        if (ps && st.spindrift_rate > 0.0f && cr > 0.76f && wy > 2 && wy < H - 2) {
+            if (rng.frand() < st.spindrift_rate * (cr - 0.72f) * 0.45f) {
                 float pwr = (16.0f + 24.0f * cr) * (sc * 0.55f);
                 ps->spawn(float(x), yf + 0.5f,
                           st.wind_vx * rng.range(0.65f, 1.35f) - sl * 8.0f,
                           -rng.range(0.20f, 0.75f) * pwr,
                           rng.range(0.35f, 0.85f), rng.range(0.70f, 1.55f) * (sc * 0.55f),
-                          st.foam_col, false, 36.0f * (sc * 0.52f), 2.6f, 0.026f, yf + 4.0f * sc);
+                          st.foam_col, false, 36.0f * (sc * 0.52f), 2.6f, 0.026f,
+                          yf + 4.0f * sc, st.particle_layer);
             }
         }
 
         Color extra_l = extra_light_fn ? (*extra_light_fn)(x, cr) : Color{0.0f, 0.0f, 0.0f};
-        float sub_aa = 1.0f - (yf - float(wy)); // anti-aliased top wave edge!
+        float sub_aa = 1.0f - (yf - float(wy));
 
         for (int y = std::max(0, wy); y < H; ++y) {
             float dy_px = float(y) - yf;
             float dy_sc = std::max(0.0f, dy_px * inv_sc);
             float depth = clampf(dy_px / std::max(1.0f, float(H - wy)), 0.0f, 1.0f);
 
-            // 1) Base depth gradient + perspective longitudinal water facets/ripples
-            float rib1 = std::sin((ux + scroll * 0.72f) * (0.28f - depth * 0.10f) + dy_sc * 0.65f);
-            float rib2 = std::cos((ux - scroll * 0.38f) * 0.52f + dy_sc * 1.15f - t * 2.8f);
-            float micro_n = 0.5f + 0.28f * rib1 + 0.22f * rib2;
+            // 1) Aperiodic Anisotropic Fluid FBM: wide horizontal liquid swells with perspective broadening
+            //    (NO crossed sine waves -> zero honeycomb/diamond pattern!)
+            float persp = 1.0f / (1.0f + dy_sc * 0.055f);
+            float wx = (ux + scroll * 0.78f) * 0.082f * (0.55f + 0.45f * persp) + phase_off * 5.7f;
+            float wy_n = std::pow(dy_sc, 0.82f) * 0.34f - t * 0.48f + phase_off * 2.3f;
+            float warp = vnoise2(wx * 0.62f + 13.7f, wy_n * 0.58f - t * 0.25f) - 0.5f;
+            float fluid_n = sea_fbm3(wx + warp * 0.75f, wy_n + warp * 0.45f); // smooth 0..1 organic water texture
 
-            // 3D Wave Slope Shading: forward/windward face catches sky light, back trough falls into deep shadow
-            float face_lit = clampf(0.54f - sl * 0.34f + (micro_n - 0.5f) * 0.32f, 0.10f, 1.15f);
-            Color col = lerp_col(st.body_col, st.deep_col, std::pow(depth, 0.72f));
-            col = col * (0.68f + 0.52f * face_lit);
+            // 2) Smooth 3D Wave Slope & Trough Occlusion Shading
+            float upper_tilt = std::exp(-dy_sc * 0.16f); // upper wave face tilts toward sky light
+            float face_lit = clampf(0.46f - sl * 0.32f + upper_tilt * 0.22f + (fluid_n - 0.5f) * 0.26f, 0.10f, 1.15f);
+            Color col = lerp_col(st.body_col, st.deep_col, std::pow(depth, 0.74f));
+            col = col * (0.72f + 0.48f * face_lit);
 
-            // 2) Subsurface Scattering (SSS): glowing emerald-turquoise light transmitted through thin upper wave crests!
+            // 3) Subsurface Scattering (SSS): glowing emerald-turquoise light refracting inside thin upper wave crests
             if (st.sss_intensity > 0.01f && dy_sc < 8.5f) {
-                float sss_band = std::exp(-dy_sc * 0.36f) * clampf(0.25f + cr * 0.95f, 0.0f, 1.25f);
-                col = col + st.sss_col * (sss_band * st.sss_intensity * (0.75f + 0.25f * micro_n));
+                float sss_band = std::exp(-dy_sc * 0.34f) * clampf(0.20f + cr * 0.92f, 0.0f, 1.25f);
+                col = col + st.sss_col * (sss_band * st.sss_intensity * (0.78f + 0.34f * fluid_n));
             }
 
-            // 3) Sky / Lightning / Broadside Specular Glints catching wave facets
-            float spec_facet = std::pow(clampf(face_lit * micro_n * 1.22f, 0.0f, 1.0f), 3.0f) * (1.0f - depth * 0.6f);
-            col = col + st.sky_spec_col * (st.sky_spec_amt * (0.30f + 0.95f * spec_facet));
-            col = col + extra_l * ((1.0f - depth * 0.65f) * (0.55f + 0.65f * micro_n));
+            // 4) Organic Horizontal Glints & Directional Battle/Lightning Reflections
+            float glint = std::pow(clampf(face_lit * (0.45f + 0.75f * fluid_n), 0.0f, 1.0f), 3.6f) * (1.0f - depth * 0.65f);
+            col = col + st.sky_spec_col * (st.sky_spec_amt * (0.22f + 1.05f * glint));
+            col = col + extra_l * ((1.0f - depth * 0.65f) * (0.62f + 0.55f * fluid_n));
 
-            // 4) Procedural Cellular Foam Lace Webbing & Breaking Whitecap Lip!
-            if (st.foam_intensity > 0.01f && dy_sc < 11.0f) {
-                // Sheared coordinates pull foam streaks diagonally down the trailing wave slope
-                float fx = (ux + scroll * 0.92f) * 0.48f - dy_sc * 0.42f;
-                float fy = dy_sc * 0.78f - t * 1.2f;
-                // Dual-grid cellular ridge interference creates realistic webbed ocean foam lace!
-                float cell1 = std::fabs(std::sin(fx * 1.7f + std::cos(fy * 1.9f)))
-                            + std::fabs(std::sin(fy * 2.1f - std::sin(fx * 1.4f)));
-                float web = clampf(1.38f - cell1, 0.0f, 1.0f); // bright interconnected foam filaments!
-                float foam_reach = (1.2f + cr * cr * 6.8f) * st.foam_intensity;
+            // 5) Organic Breaking Whitecaps & Wind-Pulled Trailing Foam Streamers (Domain-Warped Aperiodic FBM)
+            if (st.foam_intensity > 0.01f && dy_sc < 11.5f) {
+                float foam_reach = (0.85f + cr * cr * 6.4f) * st.foam_intensity;
                 if (dy_sc < foam_reach) {
                     float env = 1.0f - dy_sc / std::max(0.25f, foam_reach);
-                    // Solid curling whitecap right on the breaking crest lip (dy_sc < 1.35), transitioning into lacy webbing below
-                    float lip = (dy_sc < 1.45f) ? smoothstep(0.32f, 0.85f, cr + 0.22f * rib1) * (1.0f - dy_sc / 1.45f) : 0.0f;
-                    float lace = web * web * env * smoothstep(0.12f, 0.75f, cr + 0.25f);
-                    float foam_a = clampf((lip * 0.95f + lace * 0.82f) * st.foam_intensity, 0.0f, 0.96f);
-                    // Subtle sky/extra-light tinting on the shadowed underside of the whitecap curl
-                    Color f_col = st.foam_col * (0.82f + 0.18f * face_lit) + extra_l * 0.35f;
-                    col = lerp_col(col, f_col, foam_a);
+                    // Sheared flow coordinates pull irregular foam streamers diagonally down the wave back
+                    float fx = (ux + scroll * 0.90f - dy_sc * (0.85f - sl * 0.35f)) * 0.22f + warp * 1.15f + phase_off * 9.1f;
+                    float fy = dy_sc * 0.52f - t * 0.85f + warp * 0.65f;
+                    float f_noise = sea_fbm3(fx, fy);
+
+                    // Irregular tumbling whitecap lip right along breaking peaks
+                    float lip_h = (0.75f + 1.15f * f_noise) * clampf(cr, 0.0f, 1.2f);
+                    float lip = (dy_sc < lip_h)
+                        ? smoothstep(0.36f, 0.88f, cr + (f_noise - 0.5f) * 0.35f) * (1.0f - dy_sc / std::max(0.25f, lip_h))
+                        : 0.0f;
+
+                    // Ragged wind-driven foam streaks & dissolving bubble patches below the crest
+                    float streak_thresh = 0.58f - env * 0.18f * clampf(cr, 0.0f, 1.0f);
+                    float streaks = smoothstep(streak_thresh, streak_thresh + 0.20f, f_noise)
+                                  * env * smoothstep(0.22f, 0.78f, cr + 0.12f);
+
+                    float foam_a = clampf((lip * 0.95f + streaks * 0.78f) * st.foam_intensity, 0.0f, 0.95f);
+                    if (foam_a > 0.005f) {
+                        // Subtle cool shadow on underside of tumbling whitecap curl
+                        float curl_shade = clampf(0.76f + 0.24f * face_lit - 0.12f * clampf(dy_sc - 0.7f, 0.0f, 1.0f), 0.62f, 1.05f);
+                        Color f_col = st.foam_col * curl_shade + extra_l * 0.35f;
+                        col = lerp_col(col, f_col, foam_a);
+                    }
                 }
             }
 
@@ -2258,6 +2308,17 @@ int main(int argc, char** argv) {
         }
         prev_scene_id = cur_scene_id;
 
+        // Advance particle physics once per frame; scenes draw depth planes 0..3 in back-to-front order!
+        ps.update(dt);
+        ps.default_layer = 2;
+        uint32_t ps_drawn_mask = 0;
+        auto draw_ps_plane = [&](int layer) {
+            if (!(ps_drawn_mask & (1u << layer))) {
+                ps.draw_layer(cv, layer);
+                ps_drawn_mask |= (1u << layer);
+            }
+        };
+
         // =====================================================================
         // ACT 1 -> ACT 2 (0.0 - 24.5s): CONTINUOUS CALM-TO-STORM CAMERA PUSH-IN
         // Moonlit Overture & Compass -> Gathering Tempest -> Hoist the Colours!
@@ -2384,6 +2445,7 @@ int main(int argc, char** argv) {
                     wst.layer_alpha    = smoothstep(0.05f, 0.55f, storm);
                     wst.spindrift_rate = (bg_l == 1) ? (0.35f * storm) : 0.0f;
                     wst.wind_vx        = -24.0f * storm;
+                    wst.particle_layer = 0;
                     draw_ocean_wave_layer(cv, &ps, rng, sc, scroll, t, by, amp, ph, storm, shy * storm * 0.5f, wst);
                 }
             }
@@ -2415,14 +2477,16 @@ int main(int argc, char** argv) {
 
             draw_galleon(cv, ship_x, ship_y, pearl_sc, pitch, 1.0f, SHIP_PEARL, t, l_flash, detail_b);
 
-            // AAA Hull Hydrodynamics: curling Kelvin bow wave, waterline foam wake & explosive bow-slam whitewater sheets!
+            // AAA Hull Hydrodynamics on ship plane (z_layer = 1), drawn BEFORE foreground crashing waves!
             if (storm > 0.08f) {
                 ps.emit_hull_hydrodynamics(ship_x, ship_y, pitch, act12_pearl.vy, act12_pearl.vpitch,
                                            1.0f, pearl_sc, sc, wy_bow, storm, -26.0f * storm,
-                                           lerp_col({0.74f, 0.89f, 0.97f}, {0.90f, 0.96f, 1.0f}, l_flash * 0.5f));
+                                           lerp_col({0.74f, 0.89f, 0.97f}, {0.90f, 0.96f, 1.0f}, l_flash * 0.5f), 1);
             }
+            draw_ps_plane(0);
+            draw_ps_plane(1);
 
-            // 8) Foreground Crashing Storm Waves with SSS turquoise glow, cellular foam lace & wind-sheared spindrift!
+            // 8) Foreground Crashing Storm Waves (naturally occluding lower hull wake while high bow-slam plumes soar above!)
             if (fg_rise > 0.005f) {
                 for (int layer = 0; layer < 2; ++layer) {
                     float target_by = hor + (12.8f + layer * 10.5f) * sc;
@@ -2707,7 +2771,9 @@ int main(int argc, char** argv) {
                 wst.layer_alpha    = 1.0f;
                 wst.spindrift_rate = 0.35f;
                 wst.wind_vx        = -20.0f;
+                wst.particle_layer = 0;
                 draw_ocean_wave_layer(cv, &ps, rng, sc, t * 24.0f, t, hor + 4.5f * sc, 3.4f * sc, 1.9f, 0.85f, shy * 0.5f, wst, &battle_light_fn);
+                ps.default_layer = 1;
             }
 
             // Both warships riding the same heavy trochoidal battle swell with damped buoyancy & cannon recoil!
@@ -2842,7 +2908,12 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Foreground crashing battle waves with SSS turquoise crests, cellular foam lace, spindrift & fire/teal bounce!
+            // Render midground ship wakes, cannon smoke & water-geyser plumes BEFORE the foreground wave occludes their bases!
+            draw_ps_plane(0);
+            draw_ps_plane(1);
+            ps.default_layer = 2;
+
+            // Foreground crashing battle waves with SSS turquoise crests, organic foam streamers, spindrift & fire/teal bounce!
             {
                 WaveLayerStyle wst{};
                 wst.deep_col       = {0.006f, 0.030f, 0.072f};
@@ -2889,7 +2960,7 @@ int main(int argc, char** argv) {
             }
             if (t >= 63.30f && !kraken_splash) {
                 kraken_splash = true;
-                ps.hydro_splash(W*0.52f, H*0.65f, 190, 92.0f*sc, sc, {0.72f, 0.94f, 0.99f}, -20.0f);
+                ps.hydro_splash(W*0.52f, H*0.65f, 190, 92.0f*sc, sc, {0.72f, 0.94f, 0.99f}, -20.0f, 0);
             }
 
             float death_fade = 1.0f - smoothstep(62.8f, 64.8f, t);
@@ -2922,12 +2993,14 @@ int main(int argc, char** argv) {
                         float spiral2 = std::sin(ang * 9.0f + 16.0f / (r + 0.35f) - t * 8.2f) * 0.45f;
                         float spiral3 = std::cos(ang * 15.0f + 22.0f / (r + 0.40f) - t * 11.0f) * 0.24f;
                         float ridge   = spiral1 + spiral2 + spiral3;
-                        // Cellular webbed maelstrom foam lace spiralling into the vortex throat
-                        float cell    = std::fabs(std::sin(ang * 14.0f + 18.0f / (r + 0.30f) - t * 7.5f))
-                                      + std::fabs(std::cos(r * 16.0f - ang * 6.0f + t * 4.5f));
-                        float lace    = clampf(1.36f - cell, 0.0f, 1.0f);
-                        float rim_env = smoothstep(0.10f, 0.40f, r) * (1.0f - smoothstep(1.25f, 1.98f, r));
-                        float foam    = (smoothstep(0.50f, 1.08f, ridge) * 0.78f + lace * lace * smoothstep(0.05f, 0.85f, ridge) * 0.55f) * rim_env;
+                        // Aperiodic fluid FBM maelstrom foam streamers spiralling organically into the vortex throat
+                        float sp_phase = ang * 2.4f + 7.5f / (r + 0.28f) - t * 3.2f;
+                        float f_turb   = sea_fbm3(std::cos(ang) * r * 3.4f + sp_phase * 0.45f,
+                                                  std::sin(ang) * r * 3.4f - t * 0.9f);
+                        float streaks  = smoothstep(0.46f, 0.78f, f_turb + ridge * 0.16f);
+                        float rim_env  = smoothstep(0.10f, 0.40f, r) * (1.0f - smoothstep(1.25f, 1.98f, r));
+                        float foam     = (smoothstep(0.52f, 1.08f, ridge + (f_turb - 0.5f) * 0.35f) * 0.76f
+                                        + streaks * smoothstep(0.02f, 0.85f, ridge) * 0.56f) * rim_env;
                         float abyss   = smoothstep(0.05f, 0.88f, r);
                         // Rim-lit SSS turquoise-emerald funnel ridges plunging into pitch-black abyss
                         Color sea = lerp_col({0.003f, 0.012f, 0.028f}, {0.022f, 0.155f, 0.225f}, abyss);
@@ -2951,8 +3024,30 @@ int main(int argc, char** argv) {
             float emerge = smoothstep(51.6f, 53.8f, t);
             float blast_flinch = clampf(1.0f - std::fabs(t - 62.75f) / 0.85f, 0.0f, 1.0f);
 
+            // Spawn depth-assigned tentacle breach spray:
+            // - Background tentacles (indices 1,2,3,5) -> plane 0 (behind ship & front tentacles!)
+            // - Foreground tentacles (indices 0,4,6)   -> plane 2 at bottom rim entry (behind foreground rim wave!)
+            if (death_fade > 0.15f && emerge > 0.05f) {
+                const float breach_x[7] = {-74.0f, -64.0f, -42.0f, 43.0f, 58.0f, 65.0f, 86.0f};
+                const float breach_y[7] = { 41.0f,  24.0f,  22.0f, 22.0f, 41.0f, 24.0f, 42.0f};
+                const int   breach_z[7] = {     2,      0,      0,     0,     2,     0,     2};
+                float thrash_rate = 0.45f + 0.75f * roar + (1.0f - emerge) * 0.9f + blast_flinch * 1.2f;
+                for (int b_i = 0; b_i < 7; ++b_i) {
+                    if (rng.frand() < 0.32f * thrash_rate) {
+                        float bx = vcx + breach_x[b_i] * 1.08f * sc + rng.range(-3.5f, 3.5f) * sc;
+                        float by = H * 0.50f + shy + breach_y[b_i] * 1.08f * sc;
+                        float pwr = (24.0f + 26.0f * roar + 22.0f * blast_flinch) * (sc * 0.55f);
+                        ps.spawn(bx, by, rng.range(-0.65f, 0.65f) * pwr - 10.0f, -rng.range(0.55f, 1.30f) * pwr,
+                                 rng.range(0.38f, 0.85f), rng.range(0.85f, 1.80f) * (sc * 0.55f),
+                                 {0.84f, 0.95f, 1.0f}, false, 84.0f * (sc * 0.52f), 1.4f, 0.032f,
+                                 by + 2.0f * sc, breach_z[b_i]);
+                    }
+                }
+            }
+
             // LAYER 1: Kraken Background Tentacles + Colossal Armored Mantle, Eyes & Funnel Maw!
             draw_kraken_back(cv, vcx, H * 0.50f + shy, 1.08f * sc, t, roar, emerge, death_fade, l_flash, blast_flinch);
+            draw_ps_plane(0); // background breach spray & death geyser sit behind the Black Pearl!
 
             // LAYER 2: Black Pearl desperately riding turbulent maelstrom swells + bow-slam spray!
             float orbit = (t - 51.5f) * 0.32f;
@@ -2967,29 +3062,14 @@ int main(int argc, char** argv) {
             float ship_y = act5_pearl.y + shy;
             draw_galleon(cv, ship_x, ship_y, m_sc, act5_pearl.pitch, 1.0f, SHIP_PEARL, t, l_flash);
             ps.emit_hull_hydrodynamics(ship_x, ship_y, act5_pearl.pitch, act5_pearl.vy, act5_pearl.vpitch,
-                                       1.0f, m_sc, sc, mael_bow_wy, 1.0f, -28.0f, {0.78f, 0.93f, 0.99f});
+                                       1.0f, m_sc, sc, mael_bow_wy, 1.0f, -28.0f, {0.78f, 0.93f, 0.99f}, 1);
+            draw_ps_plane(1); // ship bow-slam spray renders in front of ship, BEHIND foreground tentacles!
 
             // LAYER 3: Colossal Foreground Parallax Tentacles towering in front of the ship & frame!
             draw_kraken_front(cv, vcx, H * 0.50f + shy, 1.08f * sc, t, roar, emerge, death_fade, l_flash, blast_flinch);
+            draw_ps_plane(2); // foreground tentacle base breach spray & climax blast sit behind the bottom rim swell!
 
-            // Dynamic Hydrodynamic Tentacle Breach Spray: churning water jets erupting where tentacles thrash the vortex!
-            if (death_fade > 0.15f && emerge > 0.05f) {
-                const float breach_x[7] = {-74.0f, -64.0f, -42.0f, 43.0f, 58.0f, 65.0f, 86.0f};
-                const float breach_y[7] = { 34.0f,  24.0f,  22.0f, 22.0f, 36.0f, 24.0f, 38.0f};
-                float thrash_rate = 0.45f + 0.75f * roar + (1.0f - emerge) * 0.9f + blast_flinch * 1.2f;
-                for (int b_i = 0; b_i < 7; ++b_i) {
-                    if (rng.frand() < 0.34f * thrash_rate) {
-                        float bx = vcx + breach_x[b_i] * 1.08f * sc + rng.range(-3.5f, 3.5f) * sc;
-                        float by = H * 0.50f + shy + breach_y[b_i] * 1.08f * sc;
-                        float pwr = (26.0f + 28.0f * roar + 22.0f * blast_flinch) * (sc * 0.55f);
-                        ps.spawn(bx, by, rng.range(-0.65f, 0.65f) * pwr - 10.0f, -rng.range(0.55f, 1.35f) * pwr,
-                                 rng.range(0.38f, 0.88f), rng.range(0.85f, 1.85f) * (sc * 0.55f),
-                                 {0.84f, 0.95f, 1.0f}, false, 84.0f * (sc * 0.52f), 1.4f, 0.032f, by + 2.0f * sc);
-                    }
-                }
-            }
-
-            // Crashing Foreground Maelstrom Rim Swell framing the bottom edge of the vortex!
+            // LAYER 4: Crashing Foreground Maelstrom Rim Swell framing the bottom edge of the vortex!
             {
                 WaveLayerStyle wst{};
                 wst.deep_col       = {0.003f, 0.014f, 0.035f};
@@ -3003,6 +3083,7 @@ int main(int argc, char** argv) {
                 wst.layer_alpha    = 0.92f;
                 wst.spindrift_rate = 0.85f;
                 wst.wind_vx        = -34.0f;
+                wst.particle_layer = 3;
                 draw_ocean_wave_layer(cv, &ps, rng, sc, t * 46.0f, t, H * 0.92f, 3.6f * sc, 1.4f, 1.2f, shy, wst);
             }
 
@@ -3200,7 +3281,8 @@ int main(int argc, char** argv) {
             draw_galleon(cv, ship_x, ship_y, psc, act6_pearl.pitch, 1.0f, SHIP_SILHOUETTE, t, green_flash * 0.45f);
             // Gentle sunlit bow-ripple droplets glinting gold/emerald off the Black Pearl's prow
             ps.emit_hull_hydrodynamics(ship_x, ship_y, act6_pearl.pitch, act6_pearl.vy, act6_pearl.vpitch,
-                                       1.0f, psc, sc, ship_y + 2.5f * psc, 0.22f, -6.0f, wake_c);
+                                       1.0f, psc, sc, ship_y + 2.5f * psc, 0.22f, -6.0f, wake_c, 1);
+            draw_ps_plane(1);
 
             // Volumetric foreground Caribbean swell catching warm sunset gold & Green Flash emerald translucency!
             {
@@ -3285,8 +3367,10 @@ int main(int argc, char** argv) {
                                {0.72f, 0.84f, 0.96f}, {0.42f, 0.58f, 0.78f}, smoothstep(79.0f, 80.5f, t) * fade_out);
         }
 
-        // Update & render particles on top of scene
-        ps.update_and_draw(cv, dt);
+        // Render any remaining foreground particle planes on top of scene
+        for (int L = 0; L < 4; ++L) {
+            draw_ps_plane(L);
+        }
 
         // Choreographed Cinematic Act Transitions (mist veils, storm surge, golden dawn & twilight dips)
         {
