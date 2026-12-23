@@ -1962,14 +1962,18 @@ static void draw_aztec_coin(Canvas& cv, float cx, float cy, float R, float t, fl
             if (r2 <= 1.0f) {
                 const CoinRelief& rel = (side > 0.0f) ? skull : sun;
                 // Walk the ray down into the carving, so near walls hide what lies behind them
-                const int STEPS = 7;
-                float inv = std::min(1.0f / std::fabs(d.z), 5.0f) * RELIEF / STEPS;
+                // (the crossing is interpolated between steps, so the hit moves continuously while the coin turns)
+                const int STEPS = std::clamp(int(4.0f / std::fabs(d.z)) + 1, 5, 12);
+                float inv = std::min(1.0f / std::fabs(d.z), 3.0f) * RELIEF / STEPS;
                 float u = hx, w = hy, lvl = 0.80f, h = rel.at(u * side, w);
                 for (int k = 0; k < STEPS && h < lvl; ++k) {
                     float nu = u + d.x * inv, nw = w + d.y * inv;
                     if (nu * nu + nw * nw > 0.985f) break;
-                    u = nu; w = nw; lvl -= 1.65f / STEPS;
-                    h = rel.at(u * side, w);
+                    float nlvl = lvl - 1.65f / STEPS, nh = rel.at(nu * side, nw);
+                    float q = (nh < nlvl) ? 1.0f : (lvl - h) / std::max(1e-6f, (lvl - h) + (nh - nlvl));
+                    u = lerpf(u, nu, q); w = lerpf(w, nw, q); lvl = lerpf(lvl, nlvl, q);
+                    h = (q < 1.0f) ? rel.at(u * side, w) : nh;
+                    if (q < 1.0f) break;
                 }
                 const float e = 0.022f;
                 float gx = (rel.at((u + e) * side, w) - rel.at((u - e) * side, w)) * 0.5f;
@@ -2010,21 +2014,35 @@ static void draw_aztec_coin(Canvas& cv, float cx, float cy, float R, float t, fl
     };
 
     const float ext = R * 1.24f + 1.0f;
-    const int x0 = std::max(0, int(cx - ext)), x1 = std::min(cv.W - 1, int(cx + ext));
+    const float ext_x = R * 1.26f * (std::fabs(cs) + HALF_T * std::fabs(sn)) + 2.0f;
+    const int x0 = std::max(0, int(cx - ext_x)), x1 = std::min(cv.W - 1, int(cx + ext_x));
     const int y0 = std::max(0, int(cy - ext)), y1 = std::min(cv.H - 1, int(cy + ext));
-    const int SS = 4; // 4x4 samples per pixel: antialiased silhouette, edge and carving
-    for (int y = y0; y <= y1; ++y) {
-        for (int x = x0; x <= x1; ++x) {
-            Color acc = {0.0f, 0.0f, 0.0f};
-            int hits = 0;
-            for (int j = 0; j < SS; ++j)
-                for (int i = 0; i < SS; ++i) {
-                    Color c;
-                    if (trace((x + (i + 0.5f) / SS - cx) / R, (y + (j + 0.5f) / SS - cy) / R, c)) { acc = acc + c; ++hits; }
+    // Samples per pixel: the turned face squeezes its carving horizontally, so the horizontal count grows with
+    // the foreshortening. A 2 px wide tent filter keeps thin highlights at constant brightness as they glide.
+    const int SY = 5, SX = std::clamp(int(std::ceil(5 / std::max(0.05f, std::fabs(cs)))), 5, 18);
+    const int WORKERS = 4; // interleaved rows, each written by one thread only
+    auto draw_rows = [&](int first) {
+        for (int y = y0 + first; y <= y1; y += WORKERS) {
+            for (int x = x0; x <= x1; ++x) {
+                Color acc = {0.0f, 0.0f, 0.0f};
+                float hit = 0.0f, all = 0.0f;
+                for (int j = 0; j < SY; ++j) {
+                    float oy = (j + 0.5f) / SY * 2.0f - 1.0f, wy = 1.0f - std::fabs(oy);
+                    for (int i = 0; i < SX; ++i) {
+                        float ox = (i + 0.5f) / SX * 2.0f - 1.0f, wt = wy * (1.0f - std::fabs(ox));
+                        Color c;
+                        all += wt;
+                        if (trace((x + 0.5f + ox - cx) / R, (y + 0.5f + oy - cy) / R, c)) { acc = acc + c * wt; hit += wt; }
+                    }
                 }
-            if (hits) cv.blend_px(x, y, acc * (1.0f / hits), float(hits) / (SS * SS));
+                if (hit > 0.0f) cv.blend_px(x, y, acc * (1.0f / hit), hit / all);
+            }
         }
-    }
+    };
+    std::array<std::thread, WORKERS - 1> pool;
+    for (int k = 1; k < WORKERS; ++k) pool[k - 1] = std::thread(draw_rows, k);
+    draw_rows(0);
+    for (auto& th : pool) th.join();
 }
 
 // Razor-crisp 4-point diamond specular glint for gold, jewels, and wet highlights
