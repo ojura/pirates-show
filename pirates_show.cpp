@@ -3390,28 +3390,69 @@ static inline uint8_t to_u8(float v) {
 // The picture as half-block cells (64 levels per channel). Remembers what the terminal shows and sends only the
 // cells that changed.
 struct CellScreen {
+    static constexpr uint64_t UNKNOWN = ~uint64_t(0);
     std::vector<uint64_t> shown; // top and bottom color of each cell; empty = unknown, so everything is sent
 
-    static void color(std::string& out, const char* sgr, uint32_t c) {
-        out.append(sgr);
+    // A terminal repaints every changed cell, and a fine font has 70,000 of them. A cell is therefore left as it is
+    // while both its colors are within a tolerance of the true ones. The tolerance grows with brightness, because
+    // small steps show most in dark, smooth areas. Level 1 looks the same as the exact picture; levels 2 and 3 are
+    // used only while the terminal cannot keep up.
+    int level = 1;
+    int late_frames = 0, on_time = 0, since_lowered = 1000, hold = 60;
+
+    void pace(bool late) { // once per frame: did it miss the 60 fps beat?
+        ++since_lowered;
+        if (late) {
+            on_time = 0;
+            if (level < 3 && ++late_frames >= 2) {
+                if (since_lowered < 60) hold = std::min(hold * 2, 960); // lowering was too early: wait longer next time
+                ++level;
+                late_frames = 0;
+            }
+        } else if (++on_time >= hold) {
+            on_time = late_frames = 0;
+            if (level > 1) { --level; since_lowered = 0; }
+            else hold = 60;
+        }
+    }
+
+    static int tolerance(uint32_t c, int lv) { return lv * (2 + int(std::max({c >> 16, (c >> 8) & 0xFFu, c & 0xFFu})) / 40); }
+    static int difference(uint32_t a, uint32_t b) {
+        int d = 0;
+        for (int shift = 0; shift < 24; shift += 8) d = std::max(d, std::abs(int((a >> shift) & 0xFFu) - int((b >> shift) & 0xFFu)));
+        return d;
+    }
+    static void rgb(std::string& out, uint32_t c) {
         append_u8(out, uint8_t(c >> 16)); out.push_back(';');
         append_u8(out, uint8_t(c >> 8));  out.push_back(';');
-        append_u8(out, uint8_t(c));       out.push_back('m');
+        append_u8(out, uint8_t(c));
     }
 
     void append(std::string& out, const Canvas& cv, int first_row) { // first_row: terminal row, counted from 1
         const int W = cv.W, rows = cv.H / 2;
-        if (shown.size() != size_t(W) * rows) shown.assign(size_t(W) * rows, ~uint64_t(0));
-        auto quant = [&](size_t i) {
-            return (uint32_t(to_u8(cv.r[i]) & 0xFCu) << 16) | (uint32_t(to_u8(cv.g[i]) & 0xFCu) << 8) | (to_u8(cv.b[i]) & 0xFCu);
-        };
+        if (shown.size() != size_t(W) * rows) shown.assign(size_t(W) * rows, UNKNOWN);
+        auto color = [&](size_t i) { return (uint32_t(to_u8(cv.r[i])) << 16) | (uint32_t(to_u8(cv.g[i])) << 8) | to_u8(cv.b[i]); };
         uint32_t last_fg = ~0u, last_bg = ~0u;
         for (int y = 0; y < rows; ++y) {
             int cursor = -1; // column of the cursor when it is in this row
             for (int x = 0; x < W; ++x) {
-                const uint32_t fg = quant(size_t(y * 2) * W + x), bg = quant(size_t(y * 2 + 1) * W + x);
-                const uint64_t cell = (uint64_t(fg) << 32) | bg;
+                const uint32_t top = color(size_t(y * 2) * W + x), bottom = color(size_t(y * 2 + 1) * W + x);
                 uint64_t& old = shown[size_t(y) * W + x];
+                if (old != UNKNOWN && difference(top, uint32_t(old >> 32)) <= tolerance(top, level) + 1
+                                   && difference(bottom, uint32_t(old)) <= tolerance(bottom, level) + 1) continue;
+                uint32_t fg = top & 0xFCFCFCu, bg = bottom & 0xFCFCFCu;
+                // Nearly equal halves become one plain cell, which the terminal paints with one fill instead of two
+                if (fg != bg && difference(top, bottom) <= tolerance(top, level))
+                    fg = bg = (((top ^ bottom) >> 1 & 0x7F7F7Fu) + (top & bottom)) & 0xFCFCFCu; // average per channel
+                // Within the tolerance the row goes on in the colors of the cell to the left: one fill for the whole run
+                if (x > 0) {
+                    const uint32_t left_top = uint32_t(shown[size_t(y) * W + x - 1] >> 32), left_bottom = uint32_t(shown[size_t(y) * W + x - 1]);
+                    auto fits = [&](uint32_t half, uint32_t left) { return difference(half, left) <= tolerance(half, level) + 1; };
+                    if (fits(bottom, left_bottom)) bg = left_bottom;
+                    if (bg == left_bottom && fits(top, left_bottom)) fg = bg;
+                    else if (fits(top, left_top) && fg != bg) fg = left_top;
+                }
+                const uint64_t cell = (uint64_t(fg) << 32) | bg;
                 if (cell == old) continue;
                 old = cell;
                 if (cursor != x) {
@@ -3420,8 +3461,14 @@ struct CellScreen {
                     else            out.append(std::to_string(x - cursor)).append("C");
                 }
                 cursor = x + 1;
-                if (fg != bg && fg != last_fg) color(out, "\x1b[38;2;", last_fg = fg);
-                if (bg != last_bg) color(out, "\x1b[48;2;", last_bg = bg);
+                const bool new_fg = fg != bg && fg != last_fg, new_bg = bg != last_bg;
+                if (new_fg || new_bg) {
+                    out.append("\x1b[");
+                    if (new_fg) { out.append("38;2;"); rgb(out, last_fg = fg); }
+                    if (new_fg && new_bg) out.push_back(';');
+                    if (new_bg) { out.append("48;2;"); rgb(out, last_bg = bg); }
+                    out.push_back('m');
+                }
                 out.append(fg == bg ? " " : "\xe2\x96\x80"); // upper half block
             }
         }
@@ -5640,7 +5687,10 @@ int main(int argc, char** argv) {
         }
 
         // 60 FPS: frames start on a fixed beat; after a late frame the next one starts at once
-        next_frame = std::max(next_frame + std::chrono::nanoseconds(1'000'000'000 / 60), std::chrono::steady_clock::now());
+        next_frame += std::chrono::nanoseconds(1'000'000'000 / 60);
+        const auto done = std::chrono::steady_clock::now();
+        screen.pace(done > next_frame);
+        next_frame = std::max(next_frame, done);
         std::this_thread::sleep_until(next_frame);
     }
 
