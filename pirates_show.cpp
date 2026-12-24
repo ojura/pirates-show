@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -10,6 +11,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -34,12 +36,85 @@ static void handle_sig(int sig) {
 static inline float clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
+template <int N>
+static constexpr float powi(float v) { // v to a constant whole power
+    if constexpr (N == 1) return v;
+    else if constexpr (N % 2) return powi<N - 1>(v) * v;
+    else return powi<N / 2>(v * v);
+}
 static inline float lerpf(float a, float b, float t) {
     return a + (b - a) * t;
 }
 static inline float smoothstep(float e0, float e1, float x) {
     float t = clampf((x - e0) / (e1 - e0), 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
+}
+
+// Persistent worker threads for loops whose iterations are independent (rows or columns of the picture).
+// Iterations are claimed in shrinking blocks, so a thread that wakes late or sits on a slower core does less,
+// and the caller never waits for a worker that has not claimed anything.
+class WorkerPool {
+    static constexpr int WORKERS = 3; // plus the calling thread
+    using Call = void (*)(const void*, int);
+    std::array<std::thread, WORKERS> threads;
+    std::atomic<uint64_t> range{0};  // next unclaimed iteration (high half) and end (low half)
+    std::atomic<int> left{0};        // iterations not finished yet
+    std::atomic<uint32_t> epoch{0};  // bumped for every loop; idle workers sleep on it
+    std::atomic<bool> stop{false};
+    Call call = nullptr;             // read only after a successful claim, which keeps the loop open
+    const void* body = nullptr;
+
+    void work() {
+        uint64_t r = range.load(std::memory_order_acquire);
+        for (;;) {
+            const int i = int(r >> 32), end = int(uint32_t(r));
+            if (i >= end) return;
+            const int n = std::clamp((end - i) / (2 * (WORKERS + 1)), 1, 16);
+            if (!range.compare_exchange_weak(r, (uint64_t(i + n) << 32) | uint32_t(end), std::memory_order_acq_rel)) continue;
+            for (int k = i; k < i + n; ++k) call(body, k);
+            if (left.fetch_sub(n, std::memory_order_acq_rel) == n) left.notify_one();
+            r = range.load(std::memory_order_acquire);
+        }
+    }
+
+public:
+    WorkerPool() {
+        sigset_t all, old; // signals stay with the main thread
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &old);
+        for (auto& th : threads) th = std::thread([this] {
+            for (uint32_t seen = 0;;) {
+                epoch.wait(seen);
+                seen = epoch.load();
+                if (stop) return;
+                work();
+            }
+        });
+        pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    }
+    ~WorkerPool() {
+        stop = true;
+        ++epoch;
+        epoch.notify_all();
+        for (auto& th : threads) th.join();
+    }
+    void run(int begin, int end, Call fn, const void* ctx) {
+        call = fn;
+        body = ctx;
+        left.store(end - begin, std::memory_order_relaxed);
+        range.store((uint64_t(begin) << 32) | uint32_t(end), std::memory_order_release);
+        ++epoch;
+        epoch.notify_all();
+        work();
+        for (int v; (v = left.load(std::memory_order_acquire)) != 0;) left.wait(v);
+    }
+};
+
+// Calls fn(i) for begin <= i < end on several threads; begin must not be negative
+template <class F>
+static void parallel_for(int begin, int end, const F& fn) {
+    static WorkerPool pool;
+    if (begin < end) pool.run(begin, end, [](const void* f, int i) { (*static_cast<const F*>(f))(i); }, &fn);
 }
 
 // Fast deterministic RNG
@@ -66,6 +141,10 @@ static inline Color lerp_col(const Color& a, const Color& b, float t) {
     t = clampf(t, 0.0f, 1.0f);
     return {a.r + (b.r - a.r)*t, a.g + (b.g - a.g)*t, a.b + (b.b - a.b)*t};
 }
+
+// Rows that the shapes below may touch on this thread; see draw_in_bands
+struct RowClip { int y0 = 0, y1 = 1 << 30; };
+static thread_local RowClip g_clip;
 
 // Framebuffer in virtual half-block pixels (W x H)
 struct Canvas {
@@ -115,8 +194,8 @@ struct Canvas {
     void fill_circle(float cx, float cy, float rad, const Color& c, float alpha = 1.0f, bool additive = false) {
         int x0 = std::max(0, int(std::floor(cx - rad - 1)));
         int x1 = std::min(W - 1, int(std::ceil(cx + rad + 1)));
-        int y0 = std::max(0, int(std::floor(cy - rad - 1)));
-        int y1 = std::min(H - 1, int(std::ceil(cy + rad + 1)));
+        int y0 = std::max(g_clip.y0, int(std::floor(cy - rad - 1)));
+        int y1 = std::min(std::min(H, g_clip.y1) - 1, int(std::ceil(cy + rad + 1)));
         for (int y = y0; y <= y1; ++y) {
             float dy = y + 0.5f - cy;
             for (int x = x0; x <= x1; ++x) {
@@ -134,8 +213,8 @@ struct Canvas {
     void soft_circle(float cx, float cy, float rad, const Color& c, float alpha = 1.0f) {
         int x0 = std::max(0, int(std::floor(cx - rad)));
         int x1 = std::min(W - 1, int(std::ceil(cx + rad)));
-        int y0 = std::max(0, int(std::floor(cy - rad)));
-        int y1 = std::min(H - 1, int(std::ceil(cy + rad)));
+        int y0 = std::max(g_clip.y0, int(std::floor(cy - rad)));
+        int y1 = std::min(std::min(H, g_clip.y1) - 1, int(std::ceil(cy + rad)));
         float inv_r = 1.0f / std::max(rad, 0.001f);
         for (int y = y0; y <= y1; ++y) {
             float dy = (y + 0.5f - cy) * inv_r;
@@ -153,8 +232,8 @@ struct Canvas {
     void glow_circle(float cx, float cy, float rad, const Color& c, float intensity = 1.0f) {
         int x0 = std::max(0, int(std::floor(cx - rad)));
         int x1 = std::min(W - 1, int(std::ceil(cx + rad)));
-        int y0 = std::max(0, int(std::floor(cy - rad)));
-        int y1 = std::min(H - 1, int(std::ceil(cy + rad)));
+        int y0 = std::max(g_clip.y0, int(std::floor(cy - rad)));
+        int y1 = std::min(std::min(H, g_clip.y1) - 1, int(std::ceil(cy + rad)));
         float inv_r = 1.0f / std::max(rad, 0.001f);
         for (int y = y0; y <= y1; ++y) {
             float dy = (y + 0.5f - cy) * inv_r;
@@ -174,8 +253,8 @@ struct Canvas {
         float outer = rad + thick;
         int x0 = std::max(0, int(std::floor(cx - outer - 1)));
         int x1 = std::min(W - 1, int(std::ceil(cx + outer + 1)));
-        int y0 = std::max(0, int(std::floor(cy - outer - 1)));
-        int y1 = std::min(H - 1, int(std::ceil(cy + outer + 1)));
+        int y0 = std::max(g_clip.y0, int(std::floor(cy - outer - 1)));
+        int y1 = std::min(std::min(H, g_clip.y1) - 1, int(std::ceil(cy + outer + 1)));
         for (int y = y0; y <= y1; ++y) {
             float dy = y + 0.5f - cy;
             for (int x = x0; x <= x1; ++x) {
@@ -197,17 +276,33 @@ struct Canvas {
         float maxy = std::max(y0, y1) + thick + 1;
         int ix0 = std::max(0, int(std::floor(minx)));
         int ix1 = std::min(W - 1, int(std::ceil(maxx)));
-        int iy0 = std::max(0, int(std::floor(miny)));
-        int iy1 = std::min(H - 1, int(std::ceil(maxy)));
+        int iy0 = std::max(g_clip.y0, int(std::floor(miny)));
+        int iy1 = std::min(std::min(H, g_clip.y1) - 1, int(std::ceil(maxy)));
         float dx = x1 - x0, dy = y1 - y0;
         float len2 = dx*dx + dy*dy;
+        const float reach = thick * 0.5f + 0.70f; // beyond this distance from the segment nothing is drawn
+        const float inner = std::max(0.0f, thick * 0.5f - 0.35f); // up to here the line covers a pixel fully
+        const float inner2 = (inner > 0.0f) ? inner * inner : -1.0f, outer2 = (thick * 0.5f + 0.65f) * (thick * 0.5f + 0.65f);
         for (int y = iy0; y <= iy1; ++y) {
-            for (int x = ix0; x <= ix1; ++x) {
+            // Part of the segment within reach of this row
+            float u0 = 0.0f, u1 = 1.0f;
+            const float row = y + 0.5f - y0;
+            if (std::fabs(dy) > 1e-3f) {
+                const float ua = (row - reach) / dy, ub = (row + reach) / dy;
+                u0 = std::max(0.0f, std::min(ua, ub));
+                u1 = std::min(1.0f, std::max(ua, ub));
+                if (u0 > u1) continue;
+            }
+            const float xa = x0 + dx * u0, xb = x0 + dx * u1;
+            const int rx0 = std::max(ix0, int(std::floor(std::min(xa, xb) - reach - 1.0f)));
+            const int rx1 = std::min(ix1, int(std::ceil(std::max(xa, xb) + reach + 1.0f)));
+            for (int x = rx0; x <= rx1; ++x) {
                 float px = x + 0.5f - x0, py = y + 0.5f - y0;
                 float t = len2 > 1e-6f ? clampf((px*dx + py*dy) / len2, 0.0f, 1.0f) : 0.0f;
                 float cx = px - dx * t, cy = py - dy * t;
-                float d = std::sqrt(cx*cx + cy*cy);
-                float cov = clampf(thick * 0.5f - d + 0.65f, 0.0f, 1.0f);
+                const float d2 = cx*cx + cy*cy;
+                if (d2 >= outer2) continue;
+                const float cov = (d2 <= inner2) ? 1.0f : clampf(thick * 0.5f - std::sqrt(d2) + 0.65f, 0.0f, 1.0f);
                 if (cov > 0.0f) {
                     if (additive) add_px(x, y, c, alpha * cov);
                     else blend_px(x, y, c, alpha * cov);
@@ -220,8 +315,8 @@ struct Canvas {
         if (pts.size() < 3) return;
         float miny = pts[0].second, maxy = pts[0].second;
         for (auto& p : pts) { miny = std::min(miny, p.second); maxy = std::max(maxy, p.second); }
-        int iy0 = std::max(0, int(std::floor(miny)));
-        int iy1 = std::min(H - 1, int(std::ceil(maxy)));
+        int iy0 = std::max(g_clip.y0, int(std::floor(miny)));
+        int iy1 = std::min(std::min(H, g_clip.y1) - 1, int(std::ceil(maxy)));
         std::vector<float> nodes;
         nodes.reserve(pts.size());
         for (int y = iy0; y <= iy1; ++y) {
@@ -255,7 +350,7 @@ struct Canvas {
             miny = std::min(miny, p.second); maxy = std::max(maxy, p.second);
         }
         const int ix0 = std::max(0, int(std::floor(minx))), ix1 = std::min(W - 1, int(std::floor(maxx)));
-        const int iy0 = std::max(0, int(std::floor(miny))), iy1 = std::min(H - 1, int(std::floor(maxy)));
+        const int iy0 = std::max(g_clip.y0, int(std::floor(miny))), iy1 = std::min(std::min(H, g_clip.y1) - 1, int(std::floor(maxy)));
         if (ix0 > ix1) return;
         const int SUB = 8;
         std::vector<float> nodes, cov(size_t(ix1 - ix0 + 1));
@@ -280,6 +375,18 @@ struct Canvas {
         }
     }
 };
+
+// Runs draw() once per horizontal band of the picture, several bands at a time. draw() may use only the shapes of
+// Canvas (circles, rings, lines, polygons) and must not change anything else; the result equals one plain call.
+template <class F>
+static void draw_in_bands(const Canvas& cv, const F& draw) {
+    const int BANDS = 12;
+    parallel_for(0, BANDS, [&](int b) {
+        g_clip = {b * cv.H / BANDS, (b + 1) * cv.H / BANDS};
+        draw();
+        g_clip = RowClip{};
+    });
+}
 
 // 5x7 crisp bitmap font
 static const uint8_t* get_glyph(char ch) {
@@ -505,15 +612,26 @@ struct AudioAnalyzer {
             2050, 2500, 3050, 3650, 4300, 5000, 5800, 6800
         };
         const int STEP = 2; // subsample for extreme speed
+        struct Tables { float win[WIN / STEP], c[24][WIN / STEP], s[24][WIN / STEP]; };
+        static const Tables tab = [&] {
+            Tables tb;
+            for (int k = 0; k < WIN / STEP; ++k) {
+                const int i = k * STEP;
+                tb.win[k] = 0.5f - 0.5f * std::cos(2.0f * PI * i / float(WIN));
+                for (int b = 0; b < 24; ++b) {
+                    float w = 2.0f * PI * FREQS[b] / float(sr);
+                    tb.c[b][k] = std::cos(w * i);
+                    tb.s[b][k] = std::sin(w * i);
+                }
+            }
+            return tb;
+        }();
         for (int b = 0; b < 24; ++b) {
-            float w = 2.0f * PI * FREQS[b] / float(sr);
             float re = 0.0f, im = 0.0f;
-            for (int i = 0; i < WIN; i += STEP) {
-                float win = 0.5f - 0.5f * std::cos(2.0f * PI * i / float(WIN));
-                float v = mono[center - WIN/2 + i] * win;
-                float ang = w * i;
-                re += v * std::cos(ang);
-                im += v * std::sin(ang);
+            for (int k = 0; k < WIN / STEP; ++k) {
+                float v = mono[center - WIN/2 + k * STEP] * tab.win[k];
+                re += v * tab.c[b][k];
+                im += v * tab.s[b][k];
             }
             float mag = std::sqrt(re*re + im*im) / (WIN / float(STEP) * 0.35f);
             bands[b] = clampf(std::pow(mag * 2.8f, 0.72f), 0.0f, 1.0f);
@@ -774,77 +892,79 @@ static inline float smoothstep5(float edge0, float edge1, float x) {
 // Maps screen (x, y) onto a true flat 3D water plane beneath `hor` with exact
 // per-pixel sampling derivatives so high-frequency octaves fade smoothly before
 // reaching the 0.50 cells/px Nyquist limit (ZERO horizon moire or zoom crawling!).
+struct OceanPlaneRow { // everything that is constant along one screen row
+    float z_pl;      // perspective world depth Z (decreases toward foreground)
+    float dz_dy_px;  // sampling derivatives
+    float dx_dx_px;
+    float aa_rip;    // band-limit visibility weights
+    float aa_glt;
+    float aa_fine;
+};
 struct OceanPlaneSample {
     float n_rip;     // primary horizontal wave facet [0..1]
     float n_glt;     // secondary perspective glint octave [0..1]
     float n_fine;    // close-range crisp capillary ripple [0..1]
     float wx_pl;     // perspective world X
-    float z_pl;      // perspective world depth Z (decreases toward foreground)
-    float aa_rip;    // band-limit visibility weights
-    float aa_glt;
-    float aa_fine;
-    float dz_dy_px;
-    float dx_dx_px;
 };
 
-static inline OceanPlaneSample sample_ocean_plane(
-    float x_px, float y_px, float hor, int W, float sc,
-    float wx_drift, float wz_drift, float slope_x_tilt = 0.0f,
-    float k_pl = 46.0f, float y0_pl = 13.0f, float phase_off = 0.0f)
-{
+// Three perspective-stretched anisotropic ripple octaves (wide horizontally, compressed vertically)
+static constexpr float RIP_FX[3] = {0.36f, 0.78f, 1.55f}, RIP_FY[3] = {4.2f, 8.8f, 16.5f};
+
+static inline OceanPlaneRow ocean_plane_row(float y_px, float hor, float sc, float k_pl, float y0_pl) {
     const float inv_sc   = 1.0f / std::max(0.35f, sc);
     const float dy_sc    = std::max(0.0f, (y_px - hor) * inv_sc);
     const float denom    = dy_sc + y0_pl;
     const float z_pl     = k_pl / denom;
     const float dz_dy_px = (k_pl / (denom * denom)) * inv_sc;
     const float dx_dx_px = z_pl * 0.16f * inv_sc;
-
-    // Gentle optical slope tilt on wave faces (only ~0.4-0.8 world units, never wallpaper shear!)
-    const float wx_pl = ((x_px - float(W) * 0.5f) * inv_sc) * (z_pl * 0.16f) + wx_drift + slope_x_tilt * 0.45f;
-    const float wz_pl = z_pl + wz_drift - slope_x_tilt * 0.05f;
-
-    // Three perspective-stretched anisotropic ripple octaves (wide horizontally, compressed vertically)
-    constexpr float FX0 = 0.36f, FY0 = 4.2f;
-    constexpr float FX1 = 0.78f, FY1 = 8.8f;
-    constexpr float FX2 = 1.55f, FY2 = 16.5f;
-
     // Analytic Nyquist attenuation: smoothly low-pass toward 0.5 mean well before 0.50 cells/px!
-    float aa0 = 1.0f - smoothstep(0.18f, 0.40f, std::max(FX0 * dx_dx_px, FY0 * dz_dy_px));
-    float aa1 = 1.0f - smoothstep(0.18f, 0.40f, std::max(FX1 * dx_dx_px, FY1 * dz_dy_px));
-    float aa2 = 1.0f - smoothstep(0.18f, 0.40f, std::max(FX2 * dx_dx_px, FY2 * dz_dy_px));
+    auto aa = [&](int k) { return 1.0f - smoothstep(0.18f, 0.40f, std::max(RIP_FX[k] * dx_dx_px, RIP_FY[k] * dz_dy_px)); };
+    return {z_pl, dz_dy_px, dx_dx_px, aa(0), aa(1), aa(2)};
+}
+
+static inline OceanPlaneSample sample_ocean_plane(
+    const OceanPlaneRow& row, float x_px, int W, float sc,
+    float wx_drift, float wz_drift, float slope_x_tilt, float phase_off)
+{
+    const float inv_sc = 1.0f / std::max(0.35f, sc);
+    // Gentle optical slope tilt on wave faces (only ~0.4-0.8 world units, never wallpaper shear!)
+    const float wx_pl = ((x_px - float(W) * 0.5f) * inv_sc) * (row.z_pl * 0.16f) + wx_drift + slope_x_tilt * 0.45f;
+    const float wz_pl = row.z_pl + wz_drift - slope_x_tilt * 0.05f;
 
     // Unified drift direction (all octaves travel smoothly with wind, zero opposing-phase shimmer!)
-    float n0 = (aa0 > 0.005f)
-        ? lerpf(0.5f, vnoise2(wx_pl * FX0 + phase_off * 5.3f, wz_pl * FY0 + phase_off * 1.7f), aa0)
+    float n0 = (row.aa_rip > 0.005f)
+        ? lerpf(0.5f, vnoise2(wx_pl * RIP_FX[0] + phase_off * 5.3f, wz_pl * RIP_FY[0] + phase_off * 1.7f), row.aa_rip)
         : 0.5f;
-    float n1 = (aa1 > 0.005f)
-        ? lerpf(0.5f, vnoise2(wx_pl * FX1 + wz_drift * 0.18f + 13.7f + phase_off * 8.9f,
-                              wz_pl * FY1 + phase_off * 3.1f), aa1)
+    float n1 = (row.aa_glt > 0.005f)
+        ? lerpf(0.5f, vnoise2(wx_pl * RIP_FX[1] + wz_drift * 0.18f + 13.7f + phase_off * 8.9f,
+                              wz_pl * RIP_FY[1] + phase_off * 3.1f), row.aa_glt)
         : 0.5f;
-    float n2 = (aa2 > 0.005f)
-        ? lerpf(0.5f, vnoise2(wx_pl * FX2 + 27.1f + phase_off * 2.3f,
-                              wz_pl * FY2 - 11.4f), aa2)
+    float n2 = (row.aa_fine > 0.005f)
+        ? lerpf(0.5f, vnoise2(wx_pl * RIP_FX[2] + 27.1f + phase_off * 2.3f,
+                              wz_pl * RIP_FY[2] - 11.4f), row.aa_fine)
         : 0.5f;
-
-    return {n0, n1, n2, wx_pl, z_pl, aa0, aa1, aa2, dz_dy_px, dx_dx_px};
+    return {n0, n1, n2, wx_pl};
 }
 
 // Band-limited 2-octave FBM for world-water foam lace (never sparkles near the horizon)
-static inline float sample_foam_lace_aa(float wx, float wz, float dx_dx_px, float dz_dy_px,
-                                        float base_fx, float base_fz, float seed_off) {
-    float f0 = std::max(base_fx * dx_dx_px, base_fz * dz_dy_px);
-    float f1 = f0 * 2.02f;
-    float aa0 = 1.0f - smoothstep(0.20f, 0.44f, f0);
-    float aa1 = 1.0f - smoothstep(0.20f, 0.44f, f1);
-    float x0 = wx * base_fx + seed_off;
-    float y0 = wz * base_fz + seed_off * 0.61f;
-    float v0 = (aa0 > 0.005f) ? lerpf(0.5f, vnoise2(x0, y0), aa0) : 0.5f;
-    if (aa1 <= 0.005f) return v0;
-    float x1 = 1.62f * x0 - 1.21f * y0 + 17.3f;
-    float y1 = 1.21f * x0 + 1.62f * y0 + 31.7f;
-    float v1 = lerpf(0.5f, vnoise2(x1, y1), aa1);
-    return 0.64f * v0 + 0.36f * v1;
-}
+struct FoamLaceRow {
+    float base_fx, base_fz, seed_off, aa0, aa1;
+    FoamLaceRow(const OceanPlaneRow& row, float fx, float fz, float seed) : base_fx(fx), base_fz(fz), seed_off(seed) {
+        float f0 = std::max(base_fx * row.dx_dx_px, base_fz * row.dz_dy_px);
+        aa0 = 1.0f - smoothstep(0.20f, 0.44f, f0);
+        aa1 = 1.0f - smoothstep(0.20f, 0.44f, f0 * 2.02f);
+    }
+    float at(float wx, float wz) const {
+        float x0 = wx * base_fx + seed_off;
+        float y0 = wz * base_fz + seed_off * 0.61f;
+        float v0 = (aa0 > 0.005f) ? lerpf(0.5f, vnoise2(x0, y0), aa0) : 0.5f;
+        if (aa1 <= 0.005f) return v0;
+        float x1 = 1.62f * x0 - 1.21f * y0 + 17.3f;
+        float y1 = 1.21f * x0 + 1.62f * y0 + 31.7f;
+        float v1 = lerpf(0.5f, vnoise2(x1, y1), aa1);
+        return 0.64f * v0 + 0.36f * v1;
+    }
+};
 
 // Coherent unidirectional forward-leaning Gerstner-like swell train!
 // All components propagate LEFT (+scroll) following deep-water dispersion speeds
@@ -887,7 +1007,7 @@ static float storm_swell_scroll(float x_px, float sc, float scroll, float base_y
 // - Surface ripples & foam lace sit on the FIXED perspective world-water plane (ZERO rubber-sheet paste!)
 // - Breaking wave packets co-move with the crests instead of pinning to static screen X
 // - Full analytic Nyquist band-limiting prevents horizon sparkle & moire at every zoom level
-struct WaveLayerStyle {
+struct WaveLayer {
     Color deep_col;        // abyssal trough color
     Color body_col;        // mid-water body color
     Color sss_col;         // subsurface scattering turquoise crest glow
@@ -900,17 +1020,37 @@ struct WaveLayerStyle {
     float spindrift_rate;  // >0 spawns wind-sheared spray droplets off sharp breaking crests
     float wind_vx;         // horizontal storm wind velocity for spindrift spray
     int   particle_layer = 2; // z_layer assigned to spawned spindrift droplets
+
+    float base_y, amp, phase_off, chop, scroll, y_shake;
+    std::vector<float> top;   // water surface height in each column
+
+    void place(int W, float sc, float scroll_, float base_y_, float amp_, float phase_off_, float chop_, float y_shake_) {
+        scroll = scroll_; base_y = base_y_; amp = amp_; phase_off = phase_off_; chop = chop_; y_shake = y_shake_;
+        top.resize(W);
+        for (int x = 0; x < W; ++x) top[x] = storm_swell_scroll(float(x), sc, scroll, base_y, amp, phase_off, chop) + y_shake;
+    }
 };
 
-static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
-                                  float sc, float scroll, float t,
-                                  float base_y, float amp, float phase_off, float chop,
-                                  float y_shake, const WaveLayerStyle& st,
-                                  const std::function<Color(int, float)>* extra_light_fn = nullptr) {
+// For each column, the first row that an opaque layer drawn later paints over; water below it is never seen.
+struct HiddenBelow {
+    std::vector<int> row;
+    HiddenBelow(int W, int H) : row(W, H) {}
+    void add(const WaveLayer& l) {
+        if (l.layer_alpha < 0.995f) return;
+        for (size_t x = 0; x < row.size(); ++x) row[x] = std::min(row[x], std::max(0, int(std::floor(l.top[x])) + 1));
+    }
+    int deepest() const { return *std::max_element(row.begin(), row.end()); }
+};
+
+static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem& ps, Rng& rng, float sc, float t,
+                                  const WaveLayer& st, const HiddenBelow& hidden,
+                                  const std::function<Color(int, float)>& extra_light_fn = nullptr) {
     const int W = cv.W, H = cv.H;
     if (st.layer_alpha <= 0.005f || W <= 0 || H <= 0) return;
 
-    const float chop_k = clampf(chop, 0.0f, 1.3f);
+    const float base_y = st.base_y, amp = st.amp, scroll = st.scroll, phase_off = st.phase_off, y_shake = st.y_shake;
+    const std::vector<float>& wy_f = st.top;
+    const float chop_k = clampf(st.chop, 0.0f, 1.3f);
     const float inv_sc = 1.0f / std::max(0.35f, sc);
     // Fixed world-water plane reference above the wave trough (independent of local crest wy_f[x]!)
     // This breaks the "paste contorting to follow the silhouette" artifact completely.
@@ -919,109 +1059,131 @@ static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
     const float wx_surface_drift = scroll * 0.055f;
     const float wz_surface_drift = -t * (0.055f + 0.030f * chop_k);
 
-    // Precompute floating-point wave profile, slope, sharp crest factor & co-moving breaking packet
-    std::vector<float> wy_f(W), slope_x(W), crest_f(W), break_life(W);
-    for (int x = 0; x < W; ++x) {
-        wy_f[x] = storm_swell_scroll(float(x), sc, scroll, base_y, amp, phase_off, chop) + y_shake;
-    }
+    // Per column: wave profile, slope, sharp crest factor, co-moving breaking packet and the lighting they imply
+    struct Column {
+        int   y0, y1;        // rows drawn: y0 <= y < y1
+        float yf, slope, crest, crest_w, tilt_dark, tilt_lit, tilt_spec, curl, sss, rim;
+        float active, front_w, wake_h, wake_on, ambient, edge_a;
+        Color light;
+    };
+    std::vector<Column> cols(W);
     const float inv_amp = 1.0f / std::max(1.0f, amp * 1.15f);
+    const float chop_sp = smoothstep(0.32f, 0.85f, chop_k);
+    int y_first = H, y_last = 0;
     for (int x = 0; x < W; ++x) {
+        const float yf = wy_f[x];
+        const int wy = int(std::floor(yf));
+        Column& c = cols[x];
+        c.y0 = std::max(0, wy);
+        c.y1 = std::min(H, hidden.row[x]);
+        if (wy >= H) { c.y1 = 0; continue; }
+
         float l4 = wy_f[std::max(0, x - 4)];
         float r4 = wy_f[std::min(W - 1, x + 4)];
         float l2 = wy_f[std::max(0, x - 2)];
         float r2 = wy_f[std::min(W - 1, x + 2)];
-        slope_x[x] = (r4 - l4) * 0.125f;
-        float curv = (l2 + r2 - 2.0f * wy_f[x]);
-        float elev = clampf((base_y + y_shake - wy_f[x]) * inv_amp, -1.0f, 1.5f);
+        const float sl = (r4 - l4) * 0.125f;
+        float curv = (l2 + r2 - 2.0f * yf);
+        float elev = clampf((base_y + y_shake - yf) * inv_amp, -1.0f, 1.5f);
         float ux = float(x) * inv_sc;
         // Co-moving wave-group breaking packet: travels WITH the crest (`scroll * 0.94f`) and evolves slowly!
         // Fixes the standing-wave illusion where peaks always broke at fixed screen X columns.
         float comove_p = vnoise2((ux + scroll * 0.94f) * 0.036f + phase_off * 4.7f,
                                  t * 0.22f + phase_off * 2.1f);
-        break_life[x] = smoothstep(0.28f, 0.72f, comove_p);
+        const float bl = smoothstep(0.28f, 0.72f, comove_p);
         // Steep left-facing plunging front (sl < 0) breaks taller than smooth trailing back
-        float steep_boost = clampf(-slope_x[x] * 0.42f, -0.10f, 0.36f);
+        float steep_boost = clampf(-sl * 0.42f, -0.10f, 0.36f);
         float raw_peak = elev * 0.66f + curv * 0.85f * inv_sc + steep_boost;
-        crest_f[x] = clampf(raw_peak * (0.68f + 0.56f * break_life[x]), 0.0f, 1.45f);
-    }
-
-    for (int x = 0; x < W; ++x) {
-        float yf = wy_f[x];
-        int wy = int(std::floor(yf));
-        if (wy >= H) continue;
-
-        float sl = slope_x[x];
-        float cr = crest_f[x];
-        float bl = break_life[x];
-        float ux = float(x) * inv_sc;
+        const float cr = clampf(raw_peak * (0.68f + 0.56f * bl), 0.0f, 1.45f);
 
         // Crisp intermittent ballistic crest splashes thrown off breaking left-plunging peaks
-        if (ps && st.spindrift_rate > 0.0f && cr > 0.62f && sl < 0.05f && bl > 0.48f && wy > 2 && wy < H - 4) {
+        if (st.spindrift_rate > 0.0f && cr > 0.62f && sl < 0.05f && bl > 0.48f && wy > 2 && wy < H - 4) {
             float gust_pulse = vnoise2((ux + scroll * 0.88f) * 0.16f + phase_off * 4.1f, t * 2.6f + phase_off * 1.9f);
             if (gust_pulse > 0.62f && rng.frand() < st.spindrift_rate * (cr - 0.56f) * 0.28f) {
                 int burst = 1 + (rng.frand() < 0.45f ? 1 : 0) + (rng.frand() < 0.20f ? 1 : 0);
                 for (int bi = 0; bi < burst; ++bi) {
                     float spd = (28.0f + 32.0f * cr) * (sc * 0.55f);
-                    ps->spawn(float(x) + rng.range(-1.4f, 1.4f) * sc, yf + 0.4f,
-                              st.wind_vx * rng.range(0.25f, 0.70f) - rng.range(6.0f, 22.0f),
-                              -rng.range(0.58f, 1.25f) * spd,
-                              rng.range(0.20f, 0.44f), rng.range(0.55f, 1.15f) * (sc * 0.52f),
-                              st.foam_col, false, 168.0f * (sc * 0.52f), 0.58f, 0.020f,
-                              yf + 7.5f * sc, st.particle_layer);
+                    ps.spawn(float(x) + rng.range(-1.4f, 1.4f) * sc, yf + 0.4f,
+                             st.wind_vx * rng.range(0.25f, 0.70f) - rng.range(6.0f, 22.0f),
+                             -rng.range(0.58f, 1.25f) * spd,
+                             rng.range(0.20f, 0.44f), rng.range(0.55f, 1.15f) * (sc * 0.52f),
+                             st.foam_col, false, 168.0f * (sc * 0.52f), 0.58f, 0.020f,
+                             yf + 7.5f * sc, st.particle_layer);
                 }
             }
         }
 
-        Color extra_l = extra_light_fn ? (*extra_light_fn)(x, cr) : Color{0.0f, 0.0f, 0.0f};
-        float sub_aa = 1.0f - (yf - float(wy));
         // Macro face lighting driven by the 3D wave normal (-sl, -0.4, 1) facing storm-sky top-left
-        float face_tilt = clampf(0.46f - sl * 0.62f, 0.05f, 1.22f);
+        const float face_tilt = clampf(0.46f - sl * 0.62f, 0.05f, 1.22f);
+        c.yf = yf;
+        c.slope = sl;
+        c.crest = cr;
+        c.crest_w = clampf(cr, 0.0f, 1.2f);
+        c.tilt_dark = (1.0f - face_tilt) * 0.38f;
+        c.tilt_lit = 0.48f + 0.92f * face_tilt;
+        c.tilt_spec = clampf(0.38f + 0.68f * face_tilt, 0.08f, 1.25f);
+        c.curl = 0.88f + 0.22f * face_tilt;
+        c.sss = (cr > 0.14f) ? smoothstep(0.14f, 0.88f, cr) : 0.0f;
+        c.rim = clampf(0.45f + 0.65f * cr, 0.0f, 1.0f);
+        c.active = clampf(cr * (0.64f + 0.58f * bl), 0.0f, 1.45f);
+        c.front_w = clampf(0.90f - sl * 0.62f, 0.42f, 1.24f);
+        c.wake_h = std::max(0.30f, (1.8f + c.active * c.active * 6.0f) * st.foam_intensity);
+        c.wake_on = smoothstep(0.18f, 0.62f, c.active);
+        c.ambient = 0.45f + 0.55f * bl;
+        c.edge_a = (wy >= 0) ? clampf(1.0f - (yf - float(wy)), 0.20f, 1.0f) : 1.0f;
+        c.light = extra_light_fn ? extra_light_fn(x, cr) : Color{0.0f, 0.0f, 0.0f};
+        y_first = std::min(y_first, c.y0);
+        y_last = std::max(y_last, c.y1);
+    }
 
-        for (int y = std::max(0, wy); y < H; ++y) {
-            float dy_px = float(y) - yf;
-            float dy_sc = std::max(0.0f, dy_px * inv_sc);
-            // World-anchored screen depth (independent of local crest yf!) so shading doesn't slide vertically
-            float world_depth = clampf((float(y) - (base_y + y_shake - amp)) / std::max(1.0f, float(H - (base_y + y_shake - amp))), 0.0f, 1.0f);
+    parallel_for(y_first, y_last, [&](int y) {
+        // World-anchored screen depth (independent of local crest yf!) so shading doesn't slide vertically
+        const float world_depth = clampf((float(y) - (base_y + y_shake - amp)) / std::max(1.0f, float(H - (base_y + y_shake - amp))), 0.0f, 1.0f);
+        const float trough_occ  = std::pow(std::max(0.0f, world_depth), 0.82f);
+        const float ambient_row = (0.04f + 0.09f * chop_sp) * (1.0f - world_depth * 0.55f);
+        // The texture lies on the FIXED flat perspective world-water plane;
+        // only a gentle normal-tilt offset (the slope) couples the surface to the wave geometry.
+        const OceanPlaneRow plane = ocean_plane_row(float(y), y_plane_ref, sc, 52.0f, 14.0f);
+        const FoamLaceRow lace(plane, 1.05f, 3.85f, phase_off * 11.3f + 3.7f);
 
-            // 1) Sample water facets on the FIXED flat perspective world-water plane!
-            //    Only gentle normal-tilt offset (`sl`) couples the surface to the wave geometry.
-            OceanPlaneSample wp = sample_ocean_plane(
-                float(x), float(y), y_plane_ref, W, sc,
-                wx_surface_drift, wz_surface_drift, sl, 52.0f, 14.0f, phase_off
-            );
-            float n_rip  = wp.n_rip;
-            float n_glt  = wp.n_glt;
-            float n_fine = wp.n_fine;
+        for (int x = 0; x < W; ++x) {
+            const Column& c = cols[x];
+            if (y < c.y0 || y >= c.y1) continue;
+            const float dy_sc = std::max(0.0f, (float(y) - c.yf) * inv_sc);
+
+            // 1) Sample water facets
+            const OceanPlaneSample wp = sample_ocean_plane(plane, float(x), W, sc, wx_surface_drift, wz_surface_drift, c.slope, phase_off);
+            const float n_rip = wp.n_rip, n_glt = wp.n_glt, n_fine = wp.n_fine;
 
             // 2) High-contrast 3D Wave Slope + Deep World-Water Trough Shading
-            float trough_occ = std::pow(std::max(0.0f, world_depth), 0.82f);
             float micro_lit  = clampf((n_rip - 0.5f) * 0.54f + (n_glt - 0.5f) * 0.30f, -0.36f, 0.40f);
-            float facet      = smoothstep(0.32f, 0.78f, n_rip * 0.55f + n_glt * 0.45f);
             // Upper traveling shoulder catches sky light while deep trough drops rich & dark
-            float crest_lit  = clampf(0.48f + 0.92f * face_tilt + 0.34f * std::exp(-dy_sc * 0.42f) * clampf(cr, 0.0f, 1.2f), 0.18f, 1.72f);
-            Color col = lerp_col(st.body_col, st.deep_col, clampf(trough_occ * 0.78f + (1.0f - face_tilt) * 0.38f, 0.0f, 1.0f));
+            float shoulder   = (c.crest_w > 0.0f) ? 0.34f * std::exp(-dy_sc * 0.42f) * c.crest_w : 0.0f;
+            float crest_lit  = clampf(c.tilt_lit + shoulder, 0.18f, 1.72f);
+            Color col = lerp_col(st.body_col, st.deep_col, clampf(trough_occ * 0.78f + c.tilt_dark, 0.0f, 1.0f));
             col = col * clampf(crest_lit + micro_lit * 0.65f, 0.16f, 1.65f);
 
             // 3) Crisp Backlit Subsurface Scattering glowing through the plunging upper swell shoulder
-            if (st.sss_intensity > 0.01f && dy_sc < 5.4f && cr > 0.14f) {
-                float sss_thin = std::exp(-dy_sc * 0.58f) * smoothstep(0.14f, 0.88f, cr);
+            if (st.sss_intensity > 0.01f && dy_sc < 5.4f && c.crest > 0.14f) {
+                float facet    = smoothstep(0.32f, 0.78f, n_rip * 0.55f + n_glt * 0.45f);
+                float sss_thin = std::exp(-dy_sc * 0.58f) * c.sss;
                 col = col + st.sss_col * (sss_thin * st.sss_intensity * (0.78f + 0.72f * facet));
             }
 
             // 4) Crisp Band-Limited Specular Glints (calm swells stay silky-smooth, storm swells glint cleanly)
-            float chop_sp   = smoothstep(0.32f, 0.85f, chop_k);
             float wet_band  = smoothstep(0.42f, 0.82f, n_rip * 0.52f + n_glt * 0.48f);
-            float spark_raw = std::pow(clampf(n_glt * 0.68f + n_fine * 0.42f, 0.0f, 1.0f), 4.2f);
-            float spark     = spark_raw * wp.aa_glt * (0.14f + 0.86f * chop_sp);
+            float spark     = 0.0f;
+            if (plane.aa_glt > 0.0f)
+                spark = std::pow(clampf(n_glt * 0.68f + n_fine * 0.42f, 0.0f, 1.0f), 4.2f) * plane.aa_glt * (0.14f + 0.86f * chop_sp);
             float spec_tot  = (0.18f * wet_band + 0.92f * spark + 0.22f * wet_band * (1.0f - world_depth))
-                            * clampf(0.38f + 0.68f * face_tilt, 0.08f, 1.25f)
+                            * c.tilt_spec
                             * (1.0f - world_depth * 0.52f);
             col = col + st.sky_spec_col * (st.sky_spec_amt * (0.20f + 1.85f * spec_tot));
-            col = col + extra_l * ((1.0f - world_depth * 0.54f) * (0.46f + 0.82f * wet_band));
+            col = col + c.light * ((1.0f - world_depth * 0.54f) * (0.46f + 0.82f * wet_band));
 
             // Crisp sky/moonlight wet silhouette rim tracing every rolling wave crest
             if (dy_sc < 1.35f) {
-                float rim_edge = (1.0f - dy_sc / 1.35f) * clampf(0.45f + 0.65f * cr, 0.0f, 1.0f);
+                float rim_edge = (1.0f - dy_sc / 1.35f) * c.rim;
                 col = col + st.sky_spec_col * (rim_edge * (0.30f + st.sky_spec_amt * 0.78f));
             }
 
@@ -1029,45 +1191,41 @@ static void draw_ocean_wave_layer(Canvas& cv, ParticleSystem* ps, Rng& rng,
             //    The lacy web lives in FIXED world-plane coordinates (wx_pl, z_pl) — zero paste warp!
             //    Strong whitecaps along the active plunging shoulder anchor eye-tracking to crest motion.
             if (st.foam_intensity > 0.01f) {
-                float active  = clampf(cr * (0.64f + 0.58f * bl), 0.0f, 1.45f);
-                float front_w = clampf(0.90f - sl * 0.62f, 0.42f, 1.24f);
-
-                float lace_fbm = sample_foam_lace_aa(wp.wx_pl, wp.z_pl, wp.dx_dx_px, wp.dz_dy_px,
-                                                     1.05f, 3.85f, phase_off * 11.3f + 3.7f);
+                float lace_fbm = lace.at(wp.wx_pl, plane.z_pl);
                 float lace_v   = 1.0f - std::fabs(lace_fbm * 2.0f - 1.0f);
 
                 // Pronounced churning whitecap lip right along active crests (clean visual anchor!)
-                float lip_h = (1.15f + 1.55f * lace_fbm) * clampf(active * 1.15f, 0.0f, 1.35f);
-                float lip = (dy_sc < lip_h && active > 0.18f)
-                    ? smoothstep(0.20f, 0.62f, active + (lace_fbm - 0.5f) * 0.34f)
-                      * front_w * smoothstep(0.0f, 1.0f, 1.0f - dy_sc / std::max(0.22f, lip_h))
+                float lip_h = (1.15f + 1.55f * lace_fbm) * clampf(c.active * 1.15f, 0.0f, 1.35f);
+                float lip = (dy_sc < lip_h && c.active > 0.18f)
+                    ? smoothstep(0.20f, 0.62f, c.active + (lace_fbm - 0.5f) * 0.34f)
+                      * c.front_w * smoothstep(0.0f, 1.0f, 1.0f - dy_sc / std::max(0.22f, lip_h))
                     : 0.0f;
-                if (dy_sc >= lip_h && dy_sc < lip_h + 1.35f && active > 0.40f) {
+                if (dy_sc >= lip_h && dy_sc < lip_h + 1.35f && c.active > 0.40f) {
                     col = col * 0.60f; // crisp overhang shadow beneath the curling whitecap
                 }
 
                 // Trailing frothy web strongest immediately beneath the moving crest (subdued ambient lace
                 // on the open face so stationary surface veins never compete with traveling crests!)
-                float crest_wake = clampf(1.0f - dy_sc / std::max(0.30f, (1.8f + active * active * 6.0f) * st.foam_intensity), 0.0f, 1.0f);
-                float wake_mask  = crest_wake * (0.50f + 0.50f * crest_wake) * smoothstep(0.18f, 0.62f, active);
-                float ambient_w  = (0.04f + 0.09f * chop_sp) * (1.0f - world_depth * 0.55f) * (0.45f + 0.55f * bl);
+                float crest_wake = clampf(1.0f - dy_sc / c.wake_h, 0.0f, 1.0f);
+                float wake_mask  = crest_wake * (0.50f + 0.50f * crest_wake) * c.wake_on;
+                float ambient_w  = ambient_row * c.ambient;
                 float lace_th    = clampf(0.70f - (wake_mask * 0.30f + ambient_w * 0.08f), 0.36f, 0.80f);
                 float lace_mask  = smoothstep(lace_th, 0.88f, lace_v * (0.82f + 0.30f * n_fine));
                 float streaks    = lace_mask * clampf(wake_mask * 0.96f + ambient_w * 0.38f, 0.0f, 1.0f);
 
                 float foam_a = clampf((lip * 1.10f + streaks * 0.82f) * st.foam_intensity, 0.0f, 0.97f);
                 if (foam_a > 0.01f) {
-                    float curl_lit = clampf(0.88f + 0.22f * face_tilt - 0.10f * clampf(dy_sc - 1.1f, 0.0f, 1.0f), 0.68f, 1.10f);
-                    Color f_col = st.foam_col * curl_lit + extra_l * 0.36f;
+                    float curl_lit = clampf(c.curl - 0.10f * clampf(dy_sc - 1.1f, 0.0f, 1.0f), 0.68f, 1.10f);
+                    Color f_col = st.foam_col * curl_lit + c.light * 0.36f;
                     col = lerp_col(col, f_col, foam_a);
                 }
             }
 
-            float px_a = st.layer_alpha * ((y == wy) ? clampf(sub_aa, 0.20f, 1.0f) : 1.0f);
+            float px_a = st.layer_alpha * ((y == c.y0) ? c.edge_a : 1.0f);
             if (px_a >= 0.995f) cv.set_px(x, y, col);
             else                cv.blend_px(x, y, col, px_a);
         }
-    }
+    });
 }
 
 // Reusable damped spring-damper buoyancy simulator for heavy wooden galleons
@@ -1370,7 +1528,7 @@ static void draw_3d_compass(Canvas& cv, float cx, float cy, float R, float t, fl
     float aa = 1.25f / std::max(R, 4.0f);
     int x0 = std::max(0, int(cx - R*1.15f - 2)), x1 = std::min(cv.W-1, int(cx + R*1.15f + 2));
     int y0 = std::max(0, int(cy - R*1.15f - 2)), y1 = std::min(cv.H-1, int(cy + R*1.15f + 2));
-    for (int y = y0; y <= y1; ++y) {
+    parallel_for(y0, y1 + 1, [&](int y) {
         for (int x = x0; x <= x1; ++x) {
             float dx = (x + 0.5f - cx) / rx_face;
             float dy = (y + 0.5f - cy) / ry_face;
@@ -1388,7 +1546,7 @@ static void draw_3d_compass(Canvas& cv, float cx, float cy, float R, float t, fl
                 cv.blend_px(x, y, col, a_px);
             }
         }
-    }
+    });
 
     // 3D Outer rotating gimbal ring
     const int SEG = 72;
@@ -1502,7 +1660,7 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
         int bx1 = std::min(cv.W - 1, int(cx + 28.0f * sc));
         int by0 = std::max(0, int(bcy - 22.0f * sc));
         int by1 = std::min(cv.H - 1, int(bcy + 22.0f * sc));
-        for (int y = by0; y <= by1; ++y) {
+        parallel_for(by0, by1 + 1, [&](int y) {
             float py = (y + 0.5f - bcy) / sc;
             for (int x = bx0; x <= bx1; ++x) {
                 float px = (x + 0.5f - bcx) / sc;
@@ -1556,7 +1714,7 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
 
                 cv.blend_px(x, y, col, b_cov);
             }
-        }
+        });
 
         // Brass guard shell, knuckle-bow, ribbed leather grip & faceted pommel
         auto g_top = pt(-22.0f, -5.2f), g_mid = pt(-21.2f, 0.0f), g_bot = pt(-22.0f, 5.2f);
@@ -1696,7 +1854,7 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
     const float l1x = -0.44f, l1y = -0.58f, l1z = 0.68f;
     const float l2x =  0.74f, l2y = -0.18f, l2z = 0.65f;
 
-    for (int y = y0; y <= y1; ++y) {
+    parallel_for(y0, y1 + 1, [&](int y) {
         float ly = (y + 0.5f - cy) / sc;
         for (int x = x0; x <= x1; ++x) {
             float lx = (x + 0.5f - cx) / sc;
@@ -1816,7 +1974,7 @@ static void draw_jolly_roger(Canvas& cv, float cx, float cy, float sc, float t,
 
             cv.blend_px(x, y, col, px_a);
         }
-    }
+    });
 
     // Menacing tight halos deep inside the big eye sockets (keeps outer dark socket ring crisp!)
     Color eye_glow = cursed_emerald ? Color{0.10f, 1.0f, 0.55f} : Color{1.0f, 0.65f, 0.14f};
@@ -1931,8 +2089,14 @@ struct CoinRelief {
     }
 };
 
+// The skull and sun faces; baked on the first call, which main makes before the show starts
+static const std::array<CoinRelief, 2>& coin_faces() {
+    static const std::array<CoinRelief, 2> faces{CoinRelief(coin_height_skull), CoinRelief(coin_height_sun)};
+    return faces;
+}
+
 static void draw_aztec_coin(Canvas& cv, float cx, float cy, float R, float t, float curse_mix) {
-    static const CoinRelief skull(coin_height_skull), sun(coin_height_sun);
+    const CoinRelief &skull = coin_faces()[0], &sun = coin_faces()[1];
 
     Color gold_hi   = lerp_col({1.00f, 0.94f, 0.48f}, {0.55f, 1.00f, 0.88f}, curse_mix * 0.78f);
     Color gold_mid  = lerp_col({0.84f, 0.56f, 0.10f}, {0.16f, 0.58f, 0.50f}, curse_mix * 0.78f);
@@ -1973,7 +2137,7 @@ static void draw_aztec_coin(Canvas& cv, float cx, float cy, float R, float t, fl
         float nv = dot(n_view, v);
         V3 refl = {2.0f * nv * n_view.x - v.x, 2.0f * nv * n_view.y - v.y, 2.0f * nv * n_view.z - v.z};
         float rk = std::max(0.0f, dot(refl, key)), rt = std::max(0.0f, dot(refl, torch));
-        float gleam = std::pow(rk, 5.0f) * 0.34f + std::pow(rk, 26.0f) * 0.80f + std::pow(rt, 9.0f) * 0.26f;
+        float gleam = powi<5>(rk) * 0.34f + powi<26>(rk) * 0.80f + powi<9>(rt) * 0.26f;
         float depth = lerpf(0.72f, 1.16f, clampf(p_view.z * 0.5f + 0.5f, 0.0f, 1.0f)); // far side falls into shadow
         float sh = clampf(((0.09f + 0.60f * kd * lit + 0.18f * td + 0.15f * bd) * cavity + gleam * cavity * lit) * depth, 0.0f, 1.5f);
         Color col = (sh < 0.28f) ? lerp_col(gold_deep, gold_lo, sh / 0.28f)
@@ -2049,32 +2213,38 @@ static void draw_aztec_coin(Canvas& cv, float cx, float cy, float R, float t, fl
     const float ext_x = R * 1.26f * (std::fabs(cs) + HALF_T * std::fabs(sn)) + 2.0f;
     const int x0 = std::max(0, int(cx - ext_x)), x1 = std::min(cv.W - 1, int(cx + ext_x));
     const int y0 = std::max(0, int(cy - ext)), y1 = std::min(cv.H - 1, int(cy + ext));
-    // Samples per pixel: the turned face squeezes its carving horizontally, so the horizontal count grows with
-    // the foreshortening. A 2 px wide tent filter keeps thin highlights at constant brightness as they glide.
-    const int SY = 5, SX = std::clamp(int(std::ceil(5 / std::max(0.05f, std::fabs(cs)))), 5, 18);
-    const int WORKERS = 4; // interleaved rows, each written by one thread only
-    auto draw_rows = [&](int first) {
-        for (int y = y0 + first; y <= y1; y += WORKERS) {
-            for (int x = x0; x <= x1; ++x) {
-                Color acc = {0.0f, 0.0f, 0.0f};
-                float hit = 0.0f, all = 0.0f;
-                for (int j = 0; j < SY; ++j) {
-                    float oy = (j + 0.5f) / SY * 2.0f - 1.0f, wy = 1.0f - std::fabs(oy);
-                    for (int i = 0; i < SX; ++i) {
-                        float ox = (i + 0.5f) / SX * 2.0f - 1.0f, wt = wy * (1.0f - std::fabs(ox));
-                        Color c;
-                        all += wt;
-                        if (trace((x + 0.5f + ox - cx) / R, (y + 0.5f + oy - cy) / R, c)) { acc = acc + c * wt; hit += wt; }
-                    }
-                }
-                if (hit > 0.0f) cv.blend_px(x, y, acc * (1.0f / hit), hit / all);
-            }
+    // The coin is sampled on a grid of MX x MY points per pixel and reduced with a 2 px wide tent filter, which keeps
+    // thin highlights at constant brightness as they glide. Neighbouring pixels share the samples where their filters
+    // overlap. The turned face squeezes its carving horizontally, so MX grows with the foreshortening.
+    const int MY = 3, MX = std::clamp(int(std::ceil(2.5f / std::max(0.05f, std::fabs(cs)))), 3, 9);
+    const int w = x1 - x0 + 1, h = y1 - y0 + 1;
+    if (w <= 0 || h <= 0) return;
+    struct Acc { Color c; float hit = 0.0f; };
+    std::vector<Acc> lines(size_t(h + 1) * MY * w); // sample rows, already filtered horizontally
+    parallel_for(0, (h + 1) * MY, [&](int j) {
+        Acc* line = &lines[size_t(j) * w];
+        const float py = (y0 - 0.5f + (j + 0.5f) / MY - cy) / R;
+        for (int i = 0; i < (w + 1) * MX; ++i) {
+            Color c;
+            if (!trace((x0 - 0.5f + (i + 0.5f) / MX - cx) / R, py, c)) continue;
+            const int q = i / MX;
+            const float f = (i % MX + 0.5f) / MX;
+            if (q < w) { line[q].c = line[q].c + c * f; line[q].hit += f; }
+            if (q > 0) { line[q - 1].c = line[q - 1].c + c * (1.0f - f); line[q - 1].hit += 1.0f - f; }
         }
-    };
-    std::array<std::thread, WORKERS - 1> pool;
-    for (int k = 1; k < WORKERS; ++k) pool[k - 1] = std::thread(draw_rows, k);
-    draw_rows(0);
-    for (auto& th : pool) th.join();
+    });
+    parallel_for(0, h, [&](int r) {
+        for (int q = 0; q < w; ++q) {
+            Acc acc;
+            for (int k = 0; k < 2 * MY; ++k) {
+                const Acc& l = lines[size_t(r * MY + k) * w + q];
+                const float wy = 1.0f - std::fabs((k + 0.5f) / MY - 1.0f);
+                acc.c = acc.c + l.c * wy;
+                acc.hit += l.hit * wy;
+            }
+            if (acc.hit > 0.0f) cv.blend_px(x0 + q, y0 + r, acc.c * (1.0f / acc.hit), acc.hit / float(MX * MY));
+        }
+    });
 }
 
 // Razor-crisp 4-point diamond specular glint for gold, jewels, and wet highlights
@@ -2125,7 +2295,7 @@ static void draw_treasure_hoard(Canvas& cv, float sc, float t, float curse, floa
             top_y[x] = base_y - h;
         }
         int y_max = std::min(H - 1, int(y_limit));
-        for (int x = 0; x < W; ++x) {
+        parallel_for(0, W, [&](int x) {
             int y0 = std::max(0, int(top_y[x]));
             float slope = (x > 0 && x < W - 1) ? (top_y[x + 1] - top_y[x - 1]) * 0.5f : 0.0f;
             // Light comes predominantly from overhead center beam + subtle warm side torches
@@ -2152,7 +2322,7 @@ static void draw_treasure_hoard(Canvas& cv, float sc, float t, float curse, floa
 
                 // Animated specular flash as flickering torch/moonlight catches random coin facets
                 float glint_wave = std::sin(cell_h * 45.0f + t * (2.6f + cell_h * 2.4f) + x * 0.05f);
-                float spec = std::pow(clampf(glint_wave, 0.0f, 1.0f), 10.0f) * (0.55f + 0.75f * beam_prox);
+                float spec = powi<10>(clampf(glint_wave, 0.0f, 1.0f)) * (0.55f + 0.75f * beam_prox);
 
                 // Combine AO, ridge lighting, torch warmth, and beam illumination
                 float ridge_rim = (y - y0 < std::max(1, int(1.6f * sc))) ? 0.24f : 0.0f;
@@ -2179,7 +2349,7 @@ static void draw_treasure_hoard(Canvas& cv, float sc, float t, float curse, floa
 
                 cv.set_px(x, y, col);
             }
-        }
+        });
     };
 
     // 1) Far background shadow dunes + Midground gold mountain BEHIND the Stone Altar
@@ -2680,12 +2850,14 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
         { 43, 22, 68,  0.24f, 2.0f, 3.3f, 6.0f, -1.0f, 0.86f},
         { 65, 24, 51,  0.46f, 3.2f, 2.8f, 4.4f, -1.0f, 0.72f},
     };
-    for (int k = 0; k < 6; ++k) {
-        float sev = (ks.sever_on && k == 2) ? 0.62f : (ks.sever_on && k == 3) ? 0.72f : 1.0f;
-        draw_kraken_tentacle(cv, bg_tents[k], cx, cy, sc, t, roar_amt, rise, l_flash,
-                             ks.blast_shock, ks.agony_thrash, ks.bg_falls[k],
-                             ks.bg_sinks[k], scorch, imp, sev, 1.0f, ks.collar_phase);
-    }
+    draw_in_bands(cv, [&] {
+        for (int k = 0; k < 6; ++k) {
+            float sev = (ks.sever_on && k == 2) ? 0.62f : (ks.sever_on && k == 3) ? 0.72f : 1.0f;
+            draw_kraken_tentacle(cv, bg_tents[k], cx, cy, sc, t, roar_amt, rise, l_flash,
+                                 ks.blast_shock, ks.agony_thrash, ks.bg_falls[k],
+                                 ks.bg_sinks[k], scorch, imp, sev, 1.0f, ks.collar_phase);
+        }
+    });
 
     if (ks.head_sink >= 1.25f) return;
 
@@ -2728,7 +2900,7 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
         Color bio_c   = {1.0f, 0.34f, 0.10f};
         float bulge_dy = lerpf(0.32f, 0.85f, ks.bulge_pos);
 
-        for (int y = y0; y <= y1; ++y) {
+        parallel_for(y0, y1 + 1, [&](int y) {
             for (int x = x0; x <= x1; ++x) {
                 auto [lx, ly] = to_local(float(x) + 0.5f, float(y) + 0.5f);
                 float dy = ly / std::max(1.0f, head_ry);
@@ -2839,7 +3011,7 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
                 float bot_fade = 1.0f - smoothstep(0.76f, 1.05f, dy);
                 cv.blend_px(x, y, col, edge_aa * (0.45f + 0.55f * bot_fade));
             }
-        }
+        });
     }
 
     // 1.5) Torn Side Gill Blowout Craters + Turbulent Billowing Flame/Steam Plumes
@@ -2931,7 +3103,7 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
         int y0 = std::max(0, int(maw_yw - mrad));
         int y1 = std::min(cv.H - 1, int(maw_yw + mrad));
 
-        for (int y = y0; y <= y1; ++y) {
+        parallel_for(y0, y1 + 1, [&](int y) {
             for (int x = x0; x <= x1; ++x) {
                 auto [lx, ly] = to_local(float(x) + 0.5f, float(y) + 0.5f);
                 float dx = lx / std::max(1.0f, maw_rx);
@@ -2982,7 +3154,7 @@ static void draw_kraken_back(Canvas& cv, float cx, float cy, float sc, float t,
                     cv.set_px(x, y, throat);
                 }
             }
-        }
+        });
 
         // Vacuum suction wind streaks spiraling hungrily into the gaping maw
         if (ks.suction > 0.04f && chomp < 0.4f) {
@@ -3187,12 +3359,14 @@ static void draw_kraken_front(Canvas& cv, float cx, float cy, float sc, float t,
           0.14f - snatch_amt * 0.22f - late_claw * 0.36f, 2.4f, 3.4f, 6.8f, -1.0f, 1.08f},
         { 86, 38, 56,  0.34f, 4.1f, 3.1f, 5.5f, -1.0f, 1.02f},
     };
-    for (int k = 0; k < 3; ++k) {
-        float droop_k = (k == 1) ? lerpf(1.0f, 0.14f, late_claw) : 1.0f;
-        draw_kraken_tentacle(cv, fg_tents[k], cx, cy, sc, t, roar_amt, rise, l_flash,
-                             ks.blast_shock, ks.agony_thrash, ks.fg_falls[k],
-                             ks.fg_sinks[k], ks.scorch, ks.impact_sil, 1.0f, droop_k, ks.collar_phase);
-    }
+    draw_in_bands(cv, [&] {
+        for (int k = 0; k < 3; ++k) {
+            float droop_k = (k == 1) ? lerpf(1.0f, 0.14f, late_claw) : 1.0f;
+            draw_kraken_tentacle(cv, fg_tents[k], cx, cy, sc, t, roar_amt, rise, l_flash,
+                                 ks.blast_shock, ks.agony_thrash, ks.fg_falls[k],
+                                 ks.fg_sinks[k], ks.scorch, ks.impact_sil, 1.0f, droop_k, ks.collar_phase);
+        }
+    });
 }
 
 // Fast ANSI u8 formatter
@@ -3210,10 +3384,49 @@ static inline void append_u8(std::string& out, uint8_t v) {
 }
 
 static inline uint8_t to_u8(float v) {
-    if (v <= 0.0f) return 0;
-    if (v >= 1.0f) return 255;
-    return uint8_t(v * 255.0f + 0.5f);
+    return uint8_t(int((v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f) * 255.0f + 0.5f));
 }
+
+// The picture as half-block cells (64 levels per channel). Remembers what the terminal shows and sends only the
+// cells that changed.
+struct CellScreen {
+    std::vector<uint64_t> shown; // top and bottom color of each cell; empty = unknown, so everything is sent
+
+    static void color(std::string& out, const char* sgr, uint32_t c) {
+        out.append(sgr);
+        append_u8(out, uint8_t(c >> 16)); out.push_back(';');
+        append_u8(out, uint8_t(c >> 8));  out.push_back(';');
+        append_u8(out, uint8_t(c));       out.push_back('m');
+    }
+
+    void append(std::string& out, const Canvas& cv, int first_row) { // first_row: terminal row, counted from 1
+        const int W = cv.W, rows = cv.H / 2;
+        if (shown.size() != size_t(W) * rows) shown.assign(size_t(W) * rows, ~uint64_t(0));
+        auto quant = [&](size_t i) {
+            return (uint32_t(to_u8(cv.r[i]) & 0xFCu) << 16) | (uint32_t(to_u8(cv.g[i]) & 0xFCu) << 8) | (to_u8(cv.b[i]) & 0xFCu);
+        };
+        uint32_t last_fg = ~0u, last_bg = ~0u;
+        for (int y = 0; y < rows; ++y) {
+            int cursor = -1; // column of the cursor when it is in this row
+            for (int x = 0; x < W; ++x) {
+                const uint32_t fg = quant(size_t(y * 2) * W + x), bg = quant(size_t(y * 2 + 1) * W + x);
+                const uint64_t cell = (uint64_t(fg) << 32) | bg;
+                uint64_t& old = shown[size_t(y) * W + x];
+                if (cell == old) continue;
+                old = cell;
+                if (cursor != x) {
+                    out.append("\x1b[");
+                    if (cursor < 0) out.append(std::to_string(first_row + y)).append(";").append(std::to_string(x + 1)).append("H");
+                    else            out.append(std::to_string(x - cursor)).append("C");
+                }
+                cursor = x + 1;
+                if (fg != bg && fg != last_fg) color(out, "\x1b[38;2;", last_fg = fg);
+                if (bg != last_bg) color(out, "\x1b[48;2;", last_bg = bg);
+                out.append(fg == bg ? " " : "\xe2\x96\x80"); // upper half block
+            }
+        }
+    }
+};
 
 // Terminal raw mode guard
 struct TermGuard {
@@ -3296,6 +3509,8 @@ int main(int argc, char** argv) {
         cv.resize(cols, (rows - 3) * 2);
     }
 
+    coin_faces();
+
     // Launch audio player cleanly in background
     if (!no_audio) {
         pid_t pid = fork();
@@ -3333,12 +3548,14 @@ int main(int argc, char** argv) {
     std::array<bool, 8> kraken_arm_down{};
     std::array<bool, 3> kraken_bubble{};
 
+    CellScreen screen;
     std::string out_buf;
     out_buf.reserve(4 * 1024 * 1024);
 
     constexpr float TOTAL_DUR = tl::END;
     auto t_origin = std::chrono::steady_clock::now();
     auto t_prev = t_origin;
+    auto next_frame = t_origin;
     float fps_smooth = 60.0f;
     float shake = 0.0f;
     float flash_white = 0.0f;
@@ -3378,6 +3595,7 @@ int main(int argc, char** argv) {
                 auto sz = get_size();
                 cols = sz.first; rows = sz.second;
                 cv.resize(cols, (rows - 3) * 2);
+                screen.shown.clear();
             }
 
             // Check keyboard input via poll() without setting O_NONBLOCK on shared PTY fd
@@ -3512,25 +3730,32 @@ int main(int argc, char** argv) {
 
             // 1) Sky: Moonlit midnight gradient smoothly consumed by swirling storm clouds
             int sky_bot = std::min(H, int(hor + 6));
-            for (int y = 0; y < sky_bot; ++y) {
-                float fy = float(y) / std::max(1.0f, hor);
-                Color calm_sky = lerp_col({0.015f, 0.025f, 0.075f}, {0.052f, 0.092f, 0.185f}, clampf(fy, 0.0f, 1.0f));
+            {
+                const Color flash_tint = lerp_col({0.30f, 0.42f, 0.60f}, {0.42f, 0.58f, 0.88f}, storm);
+                const bool  cloudy = cloud_cov > 0.005f;
+                std::vector<float> front(W), c1_x(W);
                 for (int x = 0; x < W; ++x) {
-                    Color sky = calm_sky;
-                    float cloud = 0.0f;
-                    if (cloud_cov > 0.005f) {
-                        float front = smoothstep(-0.25f, 0.85f, cloud_cov * 1.35f - (float(x) / std::max(1, W)) * 0.45f);
-                        float c1 = std::sin(x * 0.045f + t * 0.72f) * std::cos(y * 0.09f - t * 0.35f);
-                        float c2 = std::sin(x * 0.11f - t * 1.25f + y * 0.05f) * 0.5f;
-                        cloud = clampf(0.5f + 0.35f * (c1 + c2), 0.0f, 1.0f);
-                        Color storm_sky = lerp_col({0.018f, 0.028f, 0.058f}, {0.075f, 0.115f, 0.182f}, cloud * (0.4f + 0.6f * clampf(fy, 0.0f, 1.0f)));
-                        sky = lerp_col(sky, storm_sky, front * cloud_cov);
-                    }
-                    Color flash_tint = lerp_col({0.30f, 0.42f, 0.60f}, {0.42f, 0.58f, 0.88f}, storm);
-                    float flash_w = lerpf(0.45f, 0.28f + 0.38f * cloud, storm);
-                    sky = sky + flash_tint * (l_flash * flash_w);
-                    cv.set_px(x, y, sky);
+                    front[x] = smoothstep(-0.25f, 0.85f, cloud_cov * 1.35f - (float(x) / std::max(1, W)) * 0.45f);
+                    c1_x[x] = std::sin(x * 0.045f + t * 0.72f);
                 }
+                parallel_for(0, sky_bot, [&](int y) {
+                    const float fy = float(y) / std::max(1.0f, hor);
+                    const Color calm_sky = lerp_col({0.015f, 0.025f, 0.075f}, {0.052f, 0.092f, 0.185f}, clampf(fy, 0.0f, 1.0f));
+                    const float c1_y = std::cos(y * 0.09f - t * 0.35f);
+                    for (int x = 0; x < W; ++x) {
+                        Color sky = calm_sky;
+                        float cloud = 0.0f;
+                        if (cloudy) {
+                            float c1 = c1_x[x] * c1_y;
+                            float c2 = std::sin(x * 0.11f - t * 1.25f + y * 0.05f) * 0.5f;
+                            cloud = clampf(0.5f + 0.35f * (c1 + c2), 0.0f, 1.0f);
+                            Color storm_sky = lerp_col({0.018f, 0.028f, 0.058f}, {0.075f, 0.115f, 0.182f}, cloud * (0.4f + 0.6f * clampf(fy, 0.0f, 1.0f)));
+                            sky = lerp_col(sky, storm_sky, front[x] * cloud_cov);
+                        }
+                        float flash_w = lerpf(0.45f, 0.28f + 0.38f * cloud, storm);
+                        cv.set_px(x, y, sky + flash_tint * (l_flash * flash_w));
+                    }
+                });
             }
 
             // 2) Twinkling stars fading as clouds thicken
@@ -3558,6 +3783,57 @@ int main(int argc, char** argv) {
             if (l2 > 0.05f) draw_lightning(cv, W*0.24f, 0, W*0.30f, hor + 4, 202u, l2);
             if (l3 > 0.05f) draw_lightning(cv, W*0.58f, 0, W*0.52f, hor + 5, 203u, l3);
 
+            // The four storm wave layers, back to front: two behind the ship, two in front of it
+            std::array<WaveLayer, 4> waves{};
+            for (int l = 0; l < 2; ++l) {
+                WaveLayer& wst = waves[l];
+                if (storm <= 0.01f) continue; // transparent
+                wst.deep_col       = (l == 0) ? Color{0.004f, 0.014f, 0.038f} : Color{0.003f, 0.011f, 0.032f};
+                wst.body_col       = (l == 0) ? Color{0.014f, 0.044f, 0.096f} : Color{0.011f, 0.044f, 0.096f};
+                wst.sss_col        = {0.04f, 0.26f, 0.36f};
+                wst.foam_col       = {0.84f, 0.92f, 0.99f};
+                wst.sky_spec_col   = {0.56f, 0.72f, 0.94f};
+                wst.sky_spec_amt   = 0.24f + l_flash * 0.52f;
+                wst.foam_intensity = (l == 0 ? 0.48f : 0.72f) * storm;
+                wst.sss_intensity  = (l == 0 ? 0.24f : 0.34f) * storm;
+                wst.layer_alpha    = smoothstep5(0.05f, 0.55f, storm);
+                wst.spindrift_rate = (l == 1) ? (0.40f * storm) : 0.0f;
+                wst.wind_vx        = -22.0f * storm;
+                wst.particle_layer = 0;
+                wst.place(W, sc, (l == 0) ? wscroll_bg0 : wscroll_bg1,
+                          hor + lerpf(l == 0 ? 3.5f : 9.5f, l == 0 ? 1.5f : 7.0f, storm) * sc,
+                          lerpf(0.45f, l == 0 ? 2.6f : 4.1f, storm) * sc,
+                          (l == 0 ? 0.0f : 2.1f), storm, shy * storm * 0.5f);
+            }
+            for (int l = 0; l < 2; ++l) {
+                WaveLayer& wst = waves[2 + l];
+                float lr = (l == 0) ? fg0_rise : fg1_rise;
+                if (lr <= 0.005f) continue; // still below the picture
+                float target_by = hor + (l == 0 ? 14.5f : 24.5f) * sc;
+                float start_by  = float(H) + (l == 0 ? 1.5f : 7.5f) * sc;
+                wst.deep_col       = (l == 0) ? Color{0.003f, 0.011f, 0.032f} : Color{0.002f, 0.008f, 0.022f};
+                wst.body_col       = (l == 0) ? Color{0.011f, 0.046f, 0.104f} : Color{0.008f, 0.038f, 0.086f};
+                wst.sss_col        = (l == 0) ? Color{0.04f, 0.30f, 0.40f}    : Color{0.03f, 0.25f, 0.35f};
+                wst.foam_col       = {0.88f, 0.94f, 1.00f};
+                wst.sky_spec_col   = {0.58f, 0.74f, 0.96f};
+                wst.sky_spec_amt   = 0.24f + l_flash * 0.56f;
+                wst.foam_intensity = (l == 0 ? 0.86f : 0.92f) * lr;
+                wst.sss_intensity  = (l == 0 ? 0.36f : 0.30f) * lr;
+                wst.layer_alpha    = 1.0f;
+                wst.spindrift_rate = (l == 0 ? 0.90f : 1.15f) * storm;
+                wst.wind_vx        = -28.0f * storm;
+                wst.place(W, sc, (l == 0) ? wscroll_fg0 : wscroll_fg1, lerpf(start_by, target_by, lr),
+                          lerpf(1.6f, l == 0 ? 4.4f : 5.8f, lr) * sc, (l == 0 ? 0.8f : 3.4f), storm, shy * storm);
+            }
+            // unseen[l]: what the layers in front of layer l hide; sea_unseen: what all four hide
+            std::array<HiddenBelow, 4> unseen{HiddenBelow(W, H), HiddenBelow(W, H), HiddenBelow(W, H), HiddenBelow(W, H)};
+            for (int l = 2; l >= 0; --l) {
+                unseen[l] = unseen[l + 1];
+                unseen[l].add(waves[l + 1]);
+            }
+            HiddenBelow sea_unseen = unseen[0];
+            sea_unseen.add(waves[0]);
+
             // 5) Base Midnight Ocean: Restored high-res aperiodic calm sea texture + moon path
             //    with analytical adaptive anisotropic SSAA (kills horizon moire & dolly crawling
             //    without blurring away the crisp glittering liquid ripples!), plus clamped fy >= 0
@@ -3573,8 +3849,8 @@ int main(int argc, char** argv) {
                 const float flash_b = l_flash * 0.36f;
                 const int   y_sea0  = std::max(0, int(std::floor(hor)));
 
-                std::vector<Color> row_acc(W);
-                for (int y = y_sea0; y < H; ++y) {
+                parallel_for(y_sea0, std::max(y_sea0, sea_unseen.deepest()), [&](int y) {
+                    thread_local std::vector<Color> row_acc;
                     const float fy_c = clampf((float(y) - hor) * inv_sh, 0.0f, 1.0f);
                     // Exact pixel-footprint derivatives of the high-res glint octave
                     const float p_depth_c = std::pow(fy_c + 0.06f, 0.58f);
@@ -3586,7 +3862,7 @@ int main(int argc, char** argv) {
                     int ny = std::clamp(int(std::ceil(fy_glt * 3.2f)), dollying ? 2 : 1, 10);
                     const float inv_taps = 1.0f / float(nx * ny);
 
-                    std::fill(row_acc.begin(), row_acc.end(), Color{0.0f, 0.0f, 0.0f});
+                    row_acc.assign(W, Color{0.0f, 0.0f, 0.0f});
                     for (int iy = 0; iy < ny; ++iy) {
                         const float sy = (float(iy) + 0.5f) / float(ny) - 0.5f;
                         const float y_s = std::max(hor, float(y) + sy);
@@ -3607,13 +3883,13 @@ int main(int argc, char** argv) {
                             for (int x = 0; x < W; ++x) {
                                 const float x_s = float(x) + sx;
                                 const float n_rip = vnoise2(x_s * k_rx + 4.3f, r_y);
-                                const float n_glt = vnoise2(x_s * k_gx + glt_tx, g_y);
                                 Color sea = base_r * (0.85f + 0.30f * n_rip);
-                                if (moon_vis > 0.01f) {
-                                    float ref_dx = (x_s - mx + (n_rip - 0.5f) * 5.0f * sc) * inv_mw;
+                                const float ref_dx = (x_s - mx + (n_rip - 0.5f) * 5.0f * sc) * inv_mw;
+                                if (moon_vis > 0.01f && ref_dx * ref_dx < 6.5f) { // outside, the moon path is below 1e-6
+                                    const float n_glt = vnoise2(x_s * k_gx + glt_tx, g_y);
                                     float env = std::exp(-ref_dx * ref_dx * 2.2f);
                                     float glint_band = smoothstep(0.36f, 0.78f, n_rip * 0.55f + n_glt * 0.55f);
-                                    float spark = std::pow(clampf(n_glt * 1.08f, 0.0f, 1.0f), 4.0f) * 0.65f;
+                                    float spark = powi<4>(clampf(n_glt * 1.08f, 0.0f, 1.0f)) * 0.65f;
                                     float moon_ref = env * (0.14f + 0.72f * glint_band + spark);
                                     sea = sea + Color{0.64f, 0.78f, 0.98f} * (moon_ref * moon_fy);
                                 }
@@ -3629,32 +3905,11 @@ int main(int argc, char** argv) {
                     } else {
                         for (int x = 0; x < W; ++x) cv.blend_px(x, y, row_acc[x] * inv_taps + flash_add, sea_cov);
                     }
-                }
+                });
             }
 
             // 6) Far & Mid-Background Volumetric Storm Ocean Layers (un-warped world texture + coherent swells)
-            if (storm > 0.01f) {
-                for (int bg_l = 0; bg_l < 2; ++bg_l) {
-                    float by     = hor + lerpf(bg_l == 0 ? 3.5f : 9.5f, bg_l == 0 ? 1.5f : 7.0f, storm) * sc;
-                    float amp    = lerpf(0.45f, bg_l == 0 ? 2.6f : 4.1f, storm) * sc;
-                    float scroll = (bg_l == 0) ? wscroll_bg0 : wscroll_bg1;
-                    float ph     = (bg_l == 0 ? 0.0f : 2.1f);
-                    WaveLayerStyle wst{};
-                    wst.deep_col       = (bg_l == 0) ? Color{0.004f, 0.014f, 0.038f} : Color{0.003f, 0.011f, 0.032f};
-                    wst.body_col       = (bg_l == 0) ? Color{0.014f, 0.044f, 0.096f} : Color{0.011f, 0.044f, 0.096f};
-                    wst.sss_col        = {0.04f, 0.26f, 0.36f};
-                    wst.foam_col       = {0.84f, 0.92f, 0.99f};
-                    wst.sky_spec_col   = {0.56f, 0.72f, 0.94f};
-                    wst.sky_spec_amt   = 0.24f + l_flash * 0.52f;
-                    wst.foam_intensity = (bg_l == 0 ? 0.48f : 0.72f) * storm;
-                    wst.sss_intensity  = (bg_l == 0 ? 0.24f : 0.34f) * storm;
-                    wst.layer_alpha    = smoothstep5(0.05f, 0.55f, storm);
-                    wst.spindrift_rate = (bg_l == 1) ? (0.40f * storm) : 0.0f;
-                    wst.wind_vx        = -22.0f * storm;
-                    wst.particle_layer = 0;
-                    draw_ocean_wave_layer(cv, &ps, rng, sc, scroll, t, by, amp, ph, storm, shy * storm * 0.5f, wst);
-                }
-            }
+            for (int l = 0; l < 2; ++l) draw_ocean_wave_layer(cv, ps, rng, sc, t, waves[l], unseen[l]);
 
             // 7) The Black Pearl: True inverse-distance quintic dolly zoom!
             //    Smoothly approaches 0.54*sc -> 0.62*sc -> 1.04*sc so full masts & Jolly Roger
@@ -3694,29 +3949,7 @@ int main(int argc, char** argv) {
             draw_ps_plane(1);
 
             // 8) Foreground Rolling Storm Waves gently rising into the bottom third (zero wall snap!)
-            for (int layer = 0; layer < 2; ++layer) {
-                float lr = (layer == 0) ? fg0_rise : fg1_rise;
-                if (lr <= 0.005f) continue;
-                float target_by = hor + (layer == 0 ? 14.5f : 24.5f) * sc;
-                float start_by  = float(H) + (layer == 0 ? 1.5f : 7.5f) * sc;
-                float by     = lerpf(start_by, target_by, lr);
-                float amp    = lerpf(1.6f, layer == 0 ? 4.4f : 5.8f, lr) * sc;
-                float scroll = (layer == 0) ? wscroll_fg0 : wscroll_fg1;
-                float ph     = (layer == 0 ? 0.8f : 3.4f);
-                WaveLayerStyle wst{};
-                wst.deep_col       = (layer == 0) ? Color{0.003f, 0.011f, 0.032f} : Color{0.002f, 0.008f, 0.022f};
-                wst.body_col       = (layer == 0) ? Color{0.011f, 0.046f, 0.104f} : Color{0.008f, 0.038f, 0.086f};
-                wst.sss_col        = (layer == 0) ? Color{0.04f, 0.30f, 0.40f}    : Color{0.03f, 0.25f, 0.35f};
-                wst.foam_col       = {0.88f, 0.94f, 1.00f};
-                wst.sky_spec_col   = {0.58f, 0.74f, 0.96f};
-                wst.sky_spec_amt   = 0.24f + l_flash * 0.56f;
-                wst.foam_intensity = (layer == 0 ? 0.86f : 0.92f) * lr;
-                wst.sss_intensity  = (layer == 0 ? 0.36f : 0.30f) * lr;
-                wst.layer_alpha    = 1.0f;
-                wst.spindrift_rate = (layer == 0 ? 0.90f : 1.15f) * storm;
-                wst.wind_vx        = -28.0f * storm;
-                draw_ocean_wave_layer(cv, &ps, rng, sc, scroll, t, by, amp, ph, storm, shy * storm, wst);
-            }
+            for (int l = 2; l < 4; ++l) draw_ocean_wave_layer(cv, ps, rng, sc, t, waves[l], unseen[l]);
 
             // 9) Driving Diagonal Storm Rain building seamlessly from first drizzle to torrential gale
             int rain_count = int(std::round(95.0f * rain_int));
@@ -3776,29 +4009,32 @@ int main(int argc, char** argv) {
             // Rich sculpted cavern vault with rocky strata, skylight opening & stalactite arches
             Color bg_top = lerp_col({0.055f, 0.025f, 0.012f}, {0.008f, 0.042f, 0.068f}, curse);
             Color bg_bot = lerp_col({0.145f, 0.068f, 0.022f}, {0.018f, 0.115f, 0.125f}, curse);
-            for (int y = 0; y < H; ++y) {
+            const Color rim = lerp_col({0.42f, 0.22f, 0.06f}, {0.20f, 0.72f, 0.78f}, curse);
+            std::vector<float> roof(W); // height of the hanging rock in each column
+            for (int x = 0; x < W; ++x) {
+                float arch = std::fabs(float(x) / W - 0.50f) * 2.0f;
+                roof[x] = (5.5f + arch * arch * 18.0f + std::sin(x * 0.14f) * 4.5f + std::cos(x * 0.37f) * 2.4f) * sc;
+                // Carve skylight opening right at center roof
+                if (arch < 0.24f) roof[x] *= smoothstep(0.10f, 0.24f, arch);
+            }
+            parallel_for(0, H, [&](int y) {
                 float fy = float(y) / H;
                 Color row_c = lerp_col(bg_top, bg_bot, fy);
+                const float strata = std::sin(y * 0.07f) * 2.1f;
                 for (int x = 0; x < W; ++x) {
-                    float nx = float(x) / W;
-                    float arch = std::fabs(nx - 0.50f) * 2.0f;
+                    float arch = std::fabs(float(x) / W - 0.50f) * 2.0f;
+                    const float stal_h = roof[x];
                     // Textured cavern rock ribs & vaulted ceiling
-                    float rock_tex = 0.5f + 0.5f * std::sin(x * 0.09f + std::sin(y * 0.07f) * 2.1f);
-                    float stal_h = (5.5f + arch * arch * 18.0f
-                                    + std::sin(x * 0.14f) * 4.5f
-                                    + std::cos(x * 0.37f) * 2.4f) * sc;
-                    // Carve skylight opening right at center roof
-                    if (arch < 0.24f) stal_h *= smoothstep(0.10f, 0.24f, arch);
+                    float rock_tex = 0.5f + 0.5f * std::sin(x * 0.09f + strata);
                     Color c = row_c * (0.78f + 0.34f * rock_tex);
                     if (y < int(stal_h)) {
                         // Dark silhouette rock stalactite with rim light on its lower edge
                         float edge = clampf(1.0f - (stal_h - float(y)) / std::max(1.2f, 2.2f * sc), 0.0f, 1.0f);
-                        Color rim = lerp_col({0.42f, 0.22f, 0.06f}, {0.20f, 0.72f, 0.78f}, curse);
                         c = row_c * 0.24f + rim * (edge * edge * 0.45f * (1.0f - arch * 0.5f));
                     }
                     cv.set_px(x, y, c);
                 }
-            }
+            });
 
             // Flickering cavern wall torches with tapered dancing flame tongues & iron brazier sconces
             for (int side = -1; side <= 1; side += 2) {
@@ -3837,7 +4073,7 @@ int main(int argc, char** argv) {
             {
                 float beam_int = lerpf(0.18f, 0.62f, curse);
                 Color beam_col = lerp_col({0.95f, 0.76f, 0.38f}, {0.22f, 0.82f, 0.88f}, curse);
-                for (int y = 0; y < H; ++y) {
+                parallel_for(0, H, [&](int y) {
                     float fy = float(y) / H;
                     float beam_w = (14.0f + fy * 38.0f) * sc;
                     float beam_cx = W * 0.50f + (fy - 0.35f) * 11.0f * sc;
@@ -3852,7 +4088,7 @@ int main(int argc, char** argv) {
                         float dust   = 0.88f + 0.12f * std::sin(y * 0.09f - t * 2.4f);
                         cv.add_px(x, y, beam_col, env * shafts * dust * beam_int * (1.0f - fy * 0.28f));
                     }
-                }
+                });
             }
 
             // AAA Multi-tier Treasure Mountains, Chest of Cortez, Artifacts, Jewels & Reflecting Lagoon!
@@ -3918,73 +4154,99 @@ int main(int argc, char** argv) {
             float pre_mael_l = lightning_at(49.8f) * 0.75f;
 
             // Churning gunpowder-haze & storm-cloud battle sky lit dynamically by broadsides!
-            for (int y = 0; y < int(hor + 6); ++y) {
-                float fy = float(y) / std::max(1.0f, hor);
+            {
+                struct SkyColumn { float c1, dutch_side, lf_fall, rf_fall; };
+                std::vector<SkyColumn> sky_col(W);
                 for (int x = 0; x < W; ++x) {
                     float nx = float(x) / W;
-                    float c1 = std::sin(x * 0.048f + t * 0.9f) * std::cos(y * 0.095f - t * 0.35f);
-                    float c2 = std::sin(x * 0.11f - t * 1.3f + y * 0.05f) * 0.5f;
-                    float cl = clampf(0.5f + 0.36f * (c1 + c2), 0.0f, 1.0f);
-                    Color sky = lerp_col({0.022f, 0.026f, 0.058f}, {0.15f, 0.085f, 0.085f}, fy * (0.45f + 0.55f * cl));
-                    // Subtle ghostly emerald atmospheric pall on the Flying Dutchman's side (right)
-                    float dutch_side = smoothstep(0.45f, 0.95f, nx);
-                    sky = sky + Color{0.02f, 0.11f, 0.10f} * (dutch_side * fy * (0.55f + 0.45f * cl));
-                    // Directional orange cannon flash (left) + spectral teal flash (right)
-                    float lf_fall = std::exp(-std::pow((nx - 0.25f) / 0.32f, 2.0f));
-                    float rf_fall = std::exp(-std::pow((nx - 0.75f) / 0.32f, 2.0f));
-                    sky = sky + Color{0.85f, 0.42f, 0.10f} * (left_flash  * lf_fall * (0.45f + 0.55f * cl));
-                    sky = sky + Color{0.18f, 0.85f, 0.68f} * (right_flash * rf_fall * (0.42f + 0.58f * cl));
-                    sky = sky + Color{0.45f, 0.62f, 0.90f} * (pre_mael_l * (0.35f + 0.55f * cl));
-                    cv.set_px(x, y, sky);
+                    sky_col[x] = {std::sin(x * 0.048f + t * 0.9f), smoothstep(0.45f, 0.95f, nx),
+                                  std::exp(-std::pow((nx - 0.25f) / 0.32f, 2.0f)), std::exp(-std::pow((nx - 0.75f) / 0.32f, 2.0f))};
                 }
+                parallel_for(0, int(hor + 6), [&](int y) {
+                    const float fy = float(y) / std::max(1.0f, hor);
+                    const float c1_y = std::cos(y * 0.095f - t * 0.35f);
+                    for (int x = 0; x < W; ++x) {
+                        const SkyColumn& c = sky_col[x];
+                        float c1 = c.c1 * c1_y;
+                        float c2 = std::sin(x * 0.11f - t * 1.3f + y * 0.05f) * 0.5f;
+                        float cl = clampf(0.5f + 0.36f * (c1 + c2), 0.0f, 1.0f);
+                        Color sky = lerp_col({0.022f, 0.026f, 0.058f}, {0.15f, 0.085f, 0.085f}, fy * (0.45f + 0.55f * cl));
+                        // Subtle ghostly emerald atmospheric pall on the Flying Dutchman's side (right)
+                        sky = sky + Color{0.02f, 0.11f, 0.10f} * (c.dutch_side * fy * (0.55f + 0.45f * cl));
+                        // Directional orange cannon flash (left) + spectral teal flash (right)
+                        sky = sky + Color{0.85f, 0.42f, 0.10f} * (left_flash  * c.lf_fall * (0.45f + 0.55f * cl));
+                        sky = sky + Color{0.18f, 0.85f, 0.68f} * (right_flash * c.rf_fall * (0.42f + 0.58f * cl));
+                        sky = sky + Color{0.45f, 0.62f, 0.90f} * (pre_mael_l * (0.35f + 0.55f * cl));
+                        cv.set_px(x, y, sky);
+                    }
+                });
             }
             if (pre_mael_l > 0.06f) {
                 draw_lightning(cv, W * 0.52f, 0, W * 0.48f, hor + 4, 498u, pre_mael_l);
             }
 
+            // Both wave layers are placed first, so the water behind them can skip what they hide
+            WaveLayer mid_wave{};
+            mid_wave.deep_col       = {0.008f, 0.032f, 0.065f};
+            mid_wave.body_col       = {0.025f, 0.120f, 0.175f};
+            mid_wave.sss_col        = {0.06f,  0.46f,  0.48f};
+            mid_wave.foam_col       = {0.78f,  0.90f,  0.95f};
+            mid_wave.sky_spec_col   = {0.42f,  0.56f,  0.75f};
+            mid_wave.sky_spec_amt   = 0.10f + pre_mael_l * 0.45f;
+            mid_wave.foam_intensity = 0.62f;
+            mid_wave.sss_intensity  = 0.52f;
+            mid_wave.layer_alpha    = 1.0f;
+            mid_wave.spindrift_rate = 0.35f;
+            mid_wave.wind_vx        = -20.0f;
+            mid_wave.particle_layer = 0;
+            mid_wave.place(W, sc, t * 24.0f, hor + 4.5f * sc, 3.4f * sc, 1.9f, 0.85f, shy * 0.5f);
+            WaveLayer front_wave{};
+            front_wave.deep_col       = {0.006f, 0.030f, 0.072f};
+            front_wave.body_col       = {0.025f, 0.145f, 0.210f};
+            front_wave.sss_col        = {0.08f,  0.54f,  0.56f};
+            front_wave.foam_col       = {0.86f,  0.95f,  0.99f};
+            front_wave.sky_spec_col   = {0.45f,  0.60f,  0.80f};
+            front_wave.sky_spec_amt   = 0.11f + pre_mael_l * 0.50f;
+            front_wave.foam_intensity = 0.88f;
+            front_wave.sss_intensity  = 0.68f;
+            front_wave.layer_alpha    = 1.0f;
+            front_wave.spindrift_rate = 0.95f;
+            front_wave.wind_vx        = -28.0f;
+            front_wave.place(W, sc, t * 38.0f, hor + 13.5f * sc, 4.9f * sc, 2.7f, 1.05f, shy);
+            HiddenBelow mid_unseen(W, H);
+            mid_unseen.add(front_wave);
+            HiddenBelow sea_unseen = mid_unseen;
+            sea_unseen.add(mid_wave);
+
+            // Reach of each ship's muzzle flash across the water
+            std::vector<float> lf_water(W), rf_water(W);
+            for (int x = 0; x < W; ++x) {
+                float nx = float(x) / W;
+                lf_water[x] = std::exp(-std::pow((nx - 0.25f) / 0.26f, 2.0f));
+                rf_water[x] = std::exp(-std::pow((nx - 0.75f) / 0.26f, 2.0f));
+            }
             // Distant battle sea reflecting cannon fire & ghostly teal mist via band-limited plane
-            for (int y = int(hor); y < H; ++y) {
+            parallel_for(int(hor), std::max(int(hor), sea_unseen.deepest()), [&](int y) {
                 float fy = (float(y) - hor) / std::max(1.0f, float(H) - hor);
                 float hor_b = smoothstep(0.0f, 0.10f, fy);
                 Color base_r = lerp_col({0.018f, 0.082f, 0.128f}, {0.006f, 0.028f, 0.056f}, fy);
+                const OceanPlaneRow plane = ocean_plane_row(float(y), hor, sc, 46.0f, 13.0f);
                 for (int x = 0; x < W; ++x) {
-                    float nx = float(x) / W;
-                    OceanPlaneSample op = sample_ocean_plane(float(x), float(y), hor, W, sc, t * 0.35f, -t * 0.05f, 0.0f, 46.0f, 13.0f, 2.3f);
+                    OceanPlaneSample op = sample_ocean_plane(plane, float(x), W, sc, t * 0.35f, -t * 0.05f, 0.0f, 2.3f);
                     float w_gl = lerpf(0.55f, smoothstep(0.28f, 0.80f, op.n_rip * 0.6f + op.n_glt * 0.4f), hor_b);
                     Color sc_c = base_r * lerpf(1.0f, 0.82f + 0.38f * op.n_rip, hor_b);
-                    float lf_fall = std::exp(-std::pow((nx - 0.25f) / 0.26f, 2.0f));
-                    float rf_fall = std::exp(-std::pow((nx - 0.75f) / 0.26f, 2.0f));
-                    sc_c = sc_c + Color{0.55f, 0.26f, 0.06f} * (left_flash  * lf_fall * w_gl * 0.65f);
-                    sc_c = sc_c + Color{0.10f, 0.52f, 0.44f} * ((0.18f + right_flash * 0.65f) * rf_fall * w_gl);
+                    sc_c = sc_c + Color{0.55f, 0.26f, 0.06f} * (left_flash  * lf_water[x] * w_gl * 0.65f);
+                    sc_c = sc_c + Color{0.10f, 0.52f, 0.44f} * ((0.18f + right_flash * 0.65f) * rf_water[x] * w_gl);
                     cv.set_px(x, y, sc_c);
                 }
-            }
+            });
             auto battle_wave_light = [&](int x, float cr) -> Color {
-                float nx = float(x) / std::max(1, W);
-                float lf = std::exp(-std::pow((nx - 0.25f) / 0.26f, 2.0f));
-                float rf = std::exp(-std::pow((nx - 0.75f) / 0.26f, 2.0f));
                 float crest_boost = 0.45f + 0.75f * cr;
-                return Color{0.62f, 0.28f, 0.06f} * (left_flash * lf * crest_boost)
-                     + Color{0.10f, 0.62f, 0.52f} * ((0.16f + right_flash * 0.85f) * rf * crest_boost);
+                return Color{0.62f, 0.28f, 0.06f} * (left_flash * lf_water[x] * crest_boost)
+                     + Color{0.10f, 0.62f, 0.52f} * ((0.16f + right_flash * 0.85f) * rf_water[x] * crest_boost);
             };
-            std::function<Color(int, float)> battle_light_fn = battle_wave_light;
-            {
-                WaveLayerStyle wst{};
-                wst.deep_col       = {0.008f, 0.032f, 0.065f};
-                wst.body_col       = {0.025f, 0.120f, 0.175f};
-                wst.sss_col        = {0.06f,  0.46f,  0.48f};
-                wst.foam_col       = {0.78f,  0.90f,  0.95f};
-                wst.sky_spec_col   = {0.42f,  0.56f,  0.75f};
-                wst.sky_spec_amt   = 0.10f + pre_mael_l * 0.45f;
-                wst.foam_intensity = 0.62f;
-                wst.sss_intensity  = 0.52f;
-                wst.layer_alpha    = 1.0f;
-                wst.spindrift_rate = 0.35f;
-                wst.wind_vx        = -20.0f;
-                wst.particle_layer = 0;
-                draw_ocean_wave_layer(cv, &ps, rng, sc, t * 24.0f, t, hor + 4.5f * sc, 3.4f * sc, 1.9f, 0.85f, shy * 0.5f, wst, &battle_light_fn);
-                ps.default_layer = 1;
-            }
+            draw_ocean_wave_layer(cv, ps, rng, sc, t, mid_wave, mid_unseen, battle_wave_light);
+            ps.default_layer = 1;
 
             // Both warships riding the same heavy trochoidal battle swell with damped buoyancy & cannon recoil!
             float b_sc = 1.12f * sc;
@@ -4124,21 +4386,7 @@ int main(int argc, char** argv) {
             ps.default_layer = 2;
 
             // Foreground crashing battle waves with SSS turquoise crests, organic foam streamers, spindrift & fire/teal bounce!
-            {
-                WaveLayerStyle wst{};
-                wst.deep_col       = {0.006f, 0.030f, 0.072f};
-                wst.body_col       = {0.025f, 0.145f, 0.210f};
-                wst.sss_col        = {0.08f,  0.54f,  0.56f};
-                wst.foam_col       = {0.86f,  0.95f,  0.99f};
-                wst.sky_spec_col   = {0.45f,  0.60f,  0.80f};
-                wst.sky_spec_amt   = 0.11f + pre_mael_l * 0.50f;
-                wst.foam_intensity = 0.88f;
-                wst.sss_intensity  = 0.68f;
-                wst.layer_alpha    = 1.0f;
-                wst.spindrift_rate = 0.95f;
-                wst.wind_vx        = -28.0f;
-                draw_ocean_wave_layer(cv, &ps, rng, sc, t * 38.0f, t, hor + 13.5f * sc, 4.9f * sc, 2.7f, 1.05f, shy, wst, &battle_light_fn);
-            }
+            draw_ocean_wave_layer(cv, ps, rng, sc, t, front_wave, HiddenBelow(W, H), battle_wave_light);
 
             float cap_a = smoothstep(37.0f, 38.0f, t) * (1.0f - smoothstep(42.0f, 43.2f, t));
             draw_text_centered(cv, "FIRE ALL CANNONS!", H * 0.085f, std::max(1, int(std::round(W / 155.0f))),
@@ -4170,60 +4418,68 @@ int main(int argc, char** argv) {
             float vcx = W * 0.52f + shx;
             float vcy = H * 0.66f + shy;
             float hor = H * 0.34f;
-            for (int y = 0; y < H; ++y) {
-                for (int x = 0; x < W; ++x) {
-                    if (y < int(hor)) {
-                        float fy = float(y) / std::max(1.0f, hor);
-                        float c1 = std::sin(x * 0.042f + t * 1.1f) * std::cos(y * 0.11f - t * 0.5f);
-                        float c2 = std::sin(x * 0.095f - t * 1.9f + y * 0.06f) * 0.55f;
-                        float cl = clampf(0.5f + 0.36f * (c1 + c2), 0.0f, 1.0f);
-                        Color sky = lerp_col({0.015f, 0.022f, 0.048f}, {0.075f, 0.13f, 0.18f}, cl * (0.35f + 0.65f * fy));
-                        float eye_gl = std::exp(-std::pow((float(x) - vcx) / (W * 0.28f), 2.0f)) * fy;
-                        sky = sky + Color{0.42f, 0.12f, 0.05f} * (eye_gl * roar * 0.65f);
-                        //Fiery orange-crimson atmospheric reflection flaring into the storm clouds on detonation!
-                        float boom_sky = (t >= 62.50f && t < 63.80f)
-                            ? (std::exp(-(t - 62.50f) * 4.5f) * 0.55f + (t >= 62.72f ? std::exp(-(t - 62.72f) * 3.2f) * 0.85f : 0.0f))
-                            : 0.0f;
-                        sky = sky + Color{0.95f, 0.36f, 0.08f} * (eye_gl * boom_sky);
-                        sky = sky + Color{0.48f, 0.68f, 0.96f} * (l_flash * (0.38f + 0.55f * cl));
-                        cv.set_px(x, y, sky);
-                    } else {
-                        float dx = (x - vcx) / (W * 0.44f);
-                        float dy = (y - vcy) / (H * 0.21f);
-                        float r  = std::sqrt(dx*dx + dy*dy);
-                        float ang = std::atan2(dy, dx);
-                        float spiral1 = std::sin(ang * 5.0f + 11.2f / (r + 0.26f) - mael_phase);
-                        float spiral2 = std::sin(ang * 9.0f + 16.0f / (r + 0.35f) - t * 8.2f) * 0.45f;
-                        float spiral3 = std::cos(ang * 15.0f + 22.0f / (r + 0.40f) - t * 11.0f) * 0.24f;
-                        float ridge   = spiral1 + spiral2 + spiral3;
-                        float sp_phase = ang * 2.4f + 7.5f / (r + 0.28f) - t * 3.2f;
-                        float f_turb   = sea_fbm3(std::cos(ang) * r * 3.4f + sp_phase * 0.45f,
-                                                  std::sin(ang) * r * 3.4f - t * 0.9f);
-                        float streaks  = smoothstep(0.46f, 0.78f, f_turb + ridge * 0.16f);
-                        float rim_env  = smoothstep(0.10f, 0.40f, r) * (1.0f - smoothstep(1.25f, 1.98f, r));
-                        float foam     = (smoothstep(0.52f, 1.08f, ridge + (f_turb - 0.5f) * 0.35f) * 0.76f
-                                        + streaks * smoothstep(0.02f, 0.85f, ridge) * 0.56f) * rim_env;
-                        float abyss   = smoothstep(0.05f, 0.88f, r);
-                        Color sea = lerp_col({0.003f, 0.012f, 0.028f}, {0.022f, 0.155f, 0.225f}, abyss);
-                        float sss = std::pow(clampf(ridge * 0.65f + 0.25f, 0.0f, 1.0f), 2.0f) * abyss;
-                        sea = sea + Color{0.05f, 0.38f, 0.42f} * (sss * 0.62f);
-
-                        // Expanding black-crimson kraken ink & churning death-boil staining the vortex!
-                        if (ink_stain > 0.01f) {
-                            float ink_r = lerpf(0.28f, 1.15f, ink_stain);
-                            float ink_m = (1.0f - smoothstep(ink_r * 0.45f, ink_r, r)) * (0.45f + 0.55f * f_turb) * ink_stain;
-                            Color ink_c = lerp_col({0.018f, 0.006f, 0.022f}, {0.14f, 0.020f, 0.032f}, smoothstep(0.35f, 0.85f, f_turb));
-                            sea = lerp_col(sea, ink_c, clampf(ink_m * 0.88f, 0.0f, 0.88f));
-                            foam = clampf(foam + boil_amt * (1.0f - smoothstep(0.18f, 0.62f, r)) * 0.42f * f_turb, 0.0f, 0.96f);
-                        }
-                        sea = lerp_col(sea, {0.84f, 0.96f, 1.0f}, clampf(foam, 0.0f, 0.94f));
-                        float mist = 1.0f - smoothstep(0.0f, 10.0f * sc, float(y) - hor);
-                        sea = lerp_col(sea, {0.07f, 0.13f, 0.18f}, mist * 0.55f);
-                        sea = sea + Color{0.28f, 0.48f, 0.65f} * (l_flash * 0.48f);
-                        cv.set_px(x, y, sea);
-                    }
-                }
+            const int hor_y = std::clamp(int(hor), 0, H);
+            // Fiery orange-crimson atmospheric reflection flaring into the storm clouds on detonation!
+            const float boom_sky = (t >= 62.50f && t < 63.80f)
+                ? (std::exp(-(t - 62.50f) * 4.5f) * 0.55f + (t >= 62.72f ? std::exp(-(t - 62.72f) * 3.2f) * 0.85f : 0.0f))
+                : 0.0f;
+            std::vector<float> c1_x(W), eye_x(W);
+            for (int x = 0; x < W; ++x) {
+                c1_x[x] = std::sin(x * 0.042f + t * 1.1f);
+                eye_x[x] = std::exp(-std::pow((float(x) - vcx) / (W * 0.28f), 2.0f));
             }
+            parallel_for(0, hor_y, [&](int y) {
+                const float fy = float(y) / std::max(1.0f, hor);
+                const float c1_y = std::cos(y * 0.11f - t * 0.5f);
+                for (int x = 0; x < W; ++x) {
+                    float c1 = c1_x[x] * c1_y;
+                    float c2 = std::sin(x * 0.095f - t * 1.9f + y * 0.06f) * 0.55f;
+                    float cl = clampf(0.5f + 0.36f * (c1 + c2), 0.0f, 1.0f);
+                    Color sky = lerp_col({0.015f, 0.022f, 0.048f}, {0.075f, 0.13f, 0.18f}, cl * (0.35f + 0.65f * fy));
+                    float eye_gl = eye_x[x] * fy;
+                    sky = sky + Color{0.42f, 0.12f, 0.05f} * (eye_gl * roar * 0.65f);
+                    sky = sky + Color{0.95f, 0.36f, 0.08f} * (eye_gl * boom_sky);
+                    sky = sky + Color{0.48f, 0.68f, 0.96f} * (l_flash * (0.38f + 0.55f * cl));
+                    cv.set_px(x, y, sky);
+                }
+            });
+            parallel_for(hor_y, H, [&](int y) {
+                const float dy = (y - vcy) / (H * 0.21f);
+                const float mist = 1.0f - smoothstep(0.0f, 10.0f * sc, float(y) - hor);
+                for (int x = 0; x < W; ++x) {
+                    float dx = (x - vcx) / (W * 0.44f);
+                    float r  = std::sqrt(dx*dx + dy*dy);
+                    float ang = std::atan2(dy, dx);
+                    float spiral1 = std::sin(ang * 5.0f + 11.2f / (r + 0.26f) - mael_phase);
+                    float spiral2 = std::sin(ang * 9.0f + 16.0f / (r + 0.35f) - t * 8.2f) * 0.45f;
+                    float spiral3 = std::cos(ang * 15.0f + 22.0f / (r + 0.40f) - t * 11.0f) * 0.24f;
+                    float ridge   = spiral1 + spiral2 + spiral3;
+                    float sp_phase = ang * 2.4f + 7.5f / (r + 0.28f) - t * 3.2f;
+                    float f_turb   = sea_fbm3(dx * 3.4f + sp_phase * 0.45f,
+                                              dy * 3.4f - t * 0.9f);
+                    float streaks  = smoothstep(0.46f, 0.78f, f_turb + ridge * 0.16f);
+                    float rim_env  = smoothstep(0.10f, 0.40f, r) * (1.0f - smoothstep(1.25f, 1.98f, r));
+                    float foam     = (smoothstep(0.52f, 1.08f, ridge + (f_turb - 0.5f) * 0.35f) * 0.76f
+                                    + streaks * smoothstep(0.02f, 0.85f, ridge) * 0.56f) * rim_env;
+                    float abyss   = smoothstep(0.05f, 0.88f, r);
+                    Color sea = lerp_col({0.003f, 0.012f, 0.028f}, {0.022f, 0.155f, 0.225f}, abyss);
+                    float sss = powi<2>(clampf(ridge * 0.65f + 0.25f, 0.0f, 1.0f)) * abyss;
+                    sea = sea + Color{0.05f, 0.38f, 0.42f} * (sss * 0.62f);
+
+                    // Expanding black-crimson kraken ink & churning death-boil staining the vortex!
+                    if (ink_stain > 0.01f) {
+                        float ink_r = lerpf(0.28f, 1.15f, ink_stain);
+                        float ink_m = (1.0f - smoothstep(ink_r * 0.45f, ink_r, r)) * (0.45f + 0.55f * f_turb) * ink_stain;
+                        Color ink_c = lerp_col({0.018f, 0.006f, 0.022f}, {0.14f, 0.020f, 0.032f}, smoothstep(0.35f, 0.85f, f_turb));
+                        sea = lerp_col(sea, ink_c, clampf(ink_m * 0.88f, 0.0f, 0.88f));
+                        foam = clampf(foam + boil_amt * (1.0f - smoothstep(0.18f, 0.62f, r)) * 0.42f * f_turb, 0.0f, 0.96f);
+                    }
+                    sea = lerp_col(sea, {0.84f, 0.96f, 1.0f}, clampf(foam, 0.0f, 0.94f));
+                    sea = lerp_col(sea, {0.07f, 0.13f, 0.18f}, mist * 0.55f);
+                    sea = sea + Color{0.28f, 0.48f, 0.65f} * (l_flash * 0.48f);
+                    cv.set_px(x, y, sea);
+                }
+            });
 
             if (l_flash > 0.05f) {
                 draw_lightning(cv, W*0.18f, 0, W*0.26f, hor + 14, 501u, l_flash);
@@ -4738,7 +4994,7 @@ int main(int argc, char** argv) {
 
             // LAYER 4: Crashing Foreground Maelstrom Rim Swell framing the bottom edge of the vortex!
             {
-                WaveLayerStyle wst{};
+                WaveLayer wst{};
                 wst.deep_col       = {0.003f, 0.014f, 0.035f};
                 wst.body_col       = {0.016f, 0.115f, 0.175f};
                 wst.sss_col        = {0.06f,  0.48f,  0.52f};
@@ -4751,7 +5007,8 @@ int main(int argc, char** argv) {
                 wst.spindrift_rate = 0.85f;
                 wst.wind_vx        = -34.0f;
                 wst.particle_layer = 3;
-                draw_ocean_wave_layer(cv, &ps, rng, sc, t * 46.0f, t, H * 0.92f, 3.6f * sc, 1.4f, 1.2f, shy, wst);
+                wst.place(W, sc, t * 46.0f, H * 0.92f, 3.6f * sc, 1.4f, 1.2f, shy);
+                draw_ocean_wave_layer(cv, ps, rng, sc, t, wst, HiddenBelow(W, H));
             }
 
             // Driving hurricane spray & maelstrom rain whipping diagonally into the vortex!
@@ -4850,7 +5107,16 @@ int main(int argc, char** argv) {
             float sun_r = 13.8f * sc;
 
             // Painterly Sunset Sky + Crepuscular Sunbeams + Gold/Emerald Underlit Tropical Clouds!
-            for (int y = 0; y < int(hor); ++y) {
+            const Color ray_col = lerp_col({1.0f, 0.72f, 0.28f}, {0.18f, 1.0f, 0.62f}, green_flash * 0.92f);
+            const Color cl_dk   = lerp_col({0.20f, 0.08f, 0.22f}, {0.07f, 0.05f, 0.14f}, smoothstep(0.4f, 1.0f, u));
+            const Color cl_rim  = lerp_col({1.00f, 0.68f, 0.24f}, {0.22f, 1.00f, 0.65f}, green_flash * 0.88f);
+            const float ray_fade = 1.0f - smoothstep(0.68f, 0.98f, u) * 0.7f;
+            std::vector<float> cw1_x(W), rim_x(W);
+            for (int x = 0; x < W; ++x) {
+                cw1_x[x] = std::sin(x * 0.035f + t * 0.22f);
+                rim_x[x] = std::exp(-std::pow((float(x) - sun_x) / (W * 0.45f), 2.0f));
+            }
+            parallel_for(0, int(hor), [&](int y) {
                 float fy = float(y) / std::max(1.0f, hor);
                 Color top_c = lerp_col({0.06f, 0.035f, 0.17f}, {0.015f, 0.025f, 0.095f}, smoothstep(0.38f, 1.0f, u));
                 Color mid_c = lerp_col({0.58f, 0.15f, 0.28f},  {0.18f,  0.065f, 0.20f},  smoothstep(0.38f, 1.0f, u));
@@ -4858,29 +5124,28 @@ int main(int argc, char** argv) {
                 Color base_sky = (fy < 0.54f) ? lerp_col(top_c, mid_c, fy / 0.54f)
                                               : lerp_col(mid_c, hor_c, (fy - 0.54f) / 0.46f);
                 float g_band = std::exp(-std::pow((1.0f - fy) / 0.36f, 2.0f));
+                const float sdy = (float(y) - std::min(sun_y, hor)) / std::max(1.0f, sc);
+                const float cw1_y = std::cos(y * 0.16f - 0.5f);
+                const float cloud_y = std::sin(clampf((fy - 0.14f) / 0.72f, 0.0f, 1.0f) * PI);
+                const float rim_y = smoothstep(0.20f, 0.78f, fy);
                 for (int x = 0; x < W; ++x) {
                     Color sky = base_sky;
                     // Radial crepuscular sunbeams fanning across the sky from the setting sun
                     float sdx = (float(x) - sun_x) / std::max(1.0f, sc);
-                    float sdy = (float(y) - std::min(sun_y, hor)) / std::max(1.0f, sc);
                     float sdist = std::sqrt(sdx * sdx + sdy * sdy);
                     float sang  = std::atan2(sdy, sdx);
-                    float rays  = std::pow(0.5f + 0.5f * std::sin(sang * 9.0f + t * 0.25f), 3.0f);
-                    float ray_env = std::exp(-sdist / 58.0f) * (1.0f - smoothstep(0.68f, 0.98f, u) * 0.7f);
-                    Color ray_col = lerp_col({1.0f, 0.72f, 0.28f}, {0.18f, 1.0f, 0.62f}, green_flash * 0.92f);
+                    float rays  = powi<3>(0.5f + 0.5f * std::sin(sang * 9.0f + t * 0.25f));
+                    float ray_env = std::exp(-sdist / 58.0f) * ray_fade;
                     sky = sky + ray_col * (rays * ray_env * (0.28f + 0.50f * green_flash));
 
                     // Sculpted drifting tropical cumulus bands lit fiery gold/emerald from underneath!
                     if (fy > 0.14f && fy < 0.86f) {
-                        float cw1 = std::sin(x * 0.035f + t * 0.22f) * std::cos(y * 0.16f - 0.5f);
+                        float cw1 = cw1_x[x] * cw1_y;
                         float cw2 = std::sin(x * 0.085f - t * 0.35f + y * 0.10f) * 0.48f;
-                        float cloud = smoothstep(0.24f, 0.82f, 0.5f + 0.42f * (cw1 + cw2))
-                                    * std::sin(clampf((fy - 0.14f) / 0.72f, 0.0f, 1.0f) * PI);
+                        float cloud = smoothstep(0.24f, 0.82f, 0.5f + 0.42f * (cw1 + cw2)) * cloud_y;
                         if (cloud > 0.01f) {
                             // Bottom edge of cloud catches bright sun/green-flash rim light
-                            float rim = smoothstep(0.20f, 0.78f, fy) * std::exp(-std::pow((float(x) - sun_x) / (W * 0.45f), 2.0f));
-                            Color cl_dk  = lerp_col({0.20f, 0.08f, 0.22f}, {0.07f, 0.05f, 0.14f}, smoothstep(0.4f, 1.0f, u));
-                            Color cl_rim = lerp_col({1.00f, 0.68f, 0.24f}, {0.22f, 1.00f, 0.65f}, green_flash * 0.88f);
+                            float rim = rim_y * rim_x[x];
                             Color cl_col = lerp_col(cl_dk, cl_rim, clampf(rim * (0.65f + 0.35f * cloud), 0.0f, 1.0f));
                             sky = lerp_col(sky, cl_col, cloud * 0.65f);
                         }
@@ -4890,7 +5155,7 @@ int main(int argc, char** argv) {
                     sky = lerp_col(sky, {0.10f, 1.0f, 0.52f}, green_flash * g_band * 0.68f);
                     cv.set_px(x, y, sky);
                 }
-            }
+            });
 
             // Early evening stars emerging at top
             for (const auto& s : stars) {
@@ -4956,8 +5221,8 @@ int main(int argc, char** argv) {
                 const float glt_tx  = -t * 0.26f + 27.3f;
                 const int   y_sea0  = std::max(0, int(std::floor(hor)));
 
-                std::vector<Color> row_acc(W);
-                for (int y = y_sea0; y < H; ++y) {
+                parallel_for(y_sea0, H, [&](int y) {
+                    thread_local std::vector<Color> row_acc;
                     const float fy_c      = clampf((float(y) - hor) * inv_sh, 0.0f, 1.0f);
                     const float p_depth_c = std::pow(fy_c + 0.06f, 0.58f);
                     const float dr_dy_c   = 0.52f * std::pow(fy_c + 0.02f, -0.48f) * 28.0f * inv_sh;
@@ -4967,7 +5232,7 @@ int main(int argc, char** argv) {
                     int ny = std::clamp(int(std::ceil(fy_glt * 3.2f)), 1, 10);
                     const float inv_taps = 1.0f / float(nx * ny);
 
-                    std::fill(row_acc.begin(), row_acc.end(), Color{0.0f, 0.0f, 0.0f});
+                    row_acc.assign(W, Color{0.0f, 0.0f, 0.0f});
                     for (int iy = 0; iy < ny; ++iy) {
                         const float sy = (float(iy) + 0.5f) / float(ny) - 0.5f;
                         const float y_s = std::max(hor, float(y) + sy);
@@ -4990,22 +5255,24 @@ int main(int argc, char** argv) {
                             for (int x = 0; x < W; ++x) {
                                 const float x_s = float(x) + sx;
                                 const float n_rip = vnoise2(x_s * k_rx + 9.7f, r_y);
-                                const float n_glt = vnoise2(x_s * k_gx + glt_tx, g_y);
                                 Color sea = base_row * (0.84f + 0.32f * n_rip);
                                 float wd_dx = (x_s - sun_x) * inv_ww;
                                 float wide_env = std::exp(-wd_dx * wd_dx);
                                 sea = sea + ref_col * (wide_env * smoothstep(0.55f, 0.88f, n_rip) * wide_amp);
                                 float ref_dx = (x_s - sun_x + (n_rip - 0.5f) * 5.2f * sc) * inv_cw;
-                                float env = std::exp(-ref_dx * ref_dx * 2.1f);
-                                float glint_band = smoothstep(0.34f, 0.78f, n_rip * 0.54f + n_glt * 0.56f);
-                                float spark = std::pow(clampf(n_glt * 1.08f, 0.0f, 1.0f), 4.0f) * 0.70f;
-                                sea = sea + ref_col * (env * (0.18f + 0.78f * glint_band + spark) * core_amp);
+                                if (ref_dx * ref_dx < 7.0f) { // outside, the core of the sun path is below 1e-6
+                                    const float n_glt = vnoise2(x_s * k_gx + glt_tx, g_y);
+                                    float env = std::exp(-ref_dx * ref_dx * 2.1f);
+                                    float glint_band = smoothstep(0.34f, 0.78f, n_rip * 0.54f + n_glt * 0.56f);
+                                    float spark = powi<4>(clampf(n_glt * 1.08f, 0.0f, 1.0f)) * 0.70f;
+                                    sea = sea + ref_col * (env * (0.18f + 0.78f * glint_band + spark) * core_amp);
+                                }
                                 row_acc[x] = row_acc[x] + sea;
                             }
                         }
                     }
                     for (int x = 0; x < W; ++x) cv.set_px(x, y, row_acc[x] * inv_taps);
-                }
+                });
             }
 
             // Gliding tropical seabirds silhouetted across the sunset
@@ -5042,7 +5309,7 @@ int main(int argc, char** argv) {
 
             // Volumetric foreground Caribbean swell catching warm sunset gold & Green Flash emerald translucency!
             {
-                WaveLayerStyle wst{};
+                WaveLayer wst{};
                 wst.deep_col       = {0.008f, 0.018f, 0.052f};
                 wst.body_col       = {0.028f, 0.055f, 0.130f};
                 wst.sss_col        = lerp_col({0.45f, 0.22f, 0.08f}, {0.08f, 0.78f, 0.46f}, green_flash * 0.9f);
@@ -5054,7 +5321,8 @@ int main(int argc, char** argv) {
                 wst.layer_alpha    = 1.0f;
                 wst.spindrift_rate = 0.0f;
                 wst.wind_vx        = -6.0f;
-                draw_ocean_wave_layer(cv, &ps, rng, sc, t * 16.0f, t, H * 0.935f, 2.0f * sc, 1.1f, 0.30f, 0.0f, wst);
+                wst.place(W, sc, t * 16.0f, H * 0.935f, 2.0f * sc, 1.1f, 0.30f, 0.0f);
+                draw_ocean_wave_layer(cv, ps, rng, sc, t, wst, HiddenBelow(W, H));
             }
 
             float cap_a = smoothstep(tl::ACT6 + 2.7f, tl::ACT6 + 3.9f, t) * (1.0f - smoothstep(tl::ACT7 - 1.7f, tl::ACT7 - 0.3f, t));
@@ -5073,7 +5341,7 @@ int main(int argc, char** argv) {
             float vis = fade_in * fade_out;
 
             // Deep Caribbean starfield & subtle twilight Milky Way glow
-            for (int y = 0; y < H; ++y) {
+            parallel_for(0, H, [&](int y) {
                 float fy = float(y) / H;
                 for (int x = 0; x < W; ++x) {
                     float nx = float(x) / W;
@@ -5082,7 +5350,7 @@ int main(int argc, char** argv) {
                     bg = bg + Color{0.055f, 0.038f, 0.085f} * (neb * 0.65f * vis);
                     cv.set_px(x, y, bg);
                 }
-            }
+            });
             // Stars, compass rose, glow and crest are drawn solid and fade in as one picture
             const Canvas night_sky = cv;
             for (const auto& s : stars) {
@@ -5141,7 +5409,7 @@ int main(int argc, char** argv) {
                 float u = 1.0f - d / half_w;           // 0 at edges -> 1 right at cut
                 float env = u * u * (3.0f - 2.0f * u); // smoothstep peak
                 const Color core_col = lerp_col(core_before, core_after, smoothstep(t_cut - 0.4f, t_cut + 0.4f, t));
-                for (int y = 0; y < H; ++y) {
+                parallel_for(0, H, [&](int y) {
                     float fy = float(y) / std::max(1.0f, float(H));
                     for (int x = 0; x < W; ++x) {
                         float nx = float(x) / std::max(1.0f, float(W));
@@ -5154,7 +5422,7 @@ int main(int argc, char** argv) {
                         Color mc = lerp_col(core_col, edge_col, clampf(radial * 0.9f, 0.0f, 1.0f));
                         cv.blend_px(x, y, mc, a);
                     }
-                }
+                });
             };
 
             // 0.0s: Smooth opening fade-in from midnight black
@@ -5197,7 +5465,7 @@ int main(int argc, char** argv) {
         {
             const float inv_hw = 2.0f / std::max(1, W);
             const float inv_hh = 2.0f / std::max(1, H);
-            for (int y = 0; y < H; ++y) {
+            parallel_for(0, H, [&](int y) {
                 float ny = (y + 0.5f) * inv_hh - 1.0f;
                 float ny2 = ny * ny;
                 size_t row = size_t(y) * W;
@@ -5210,7 +5478,7 @@ int main(int argc, char** argv) {
                     cv.g[i] *= vig;
                     cv.b[i] *= vig;
                 }
-            }
+            });
         }
 
         // Global screen flash overlay (thunder / climax / interactive cannon)
@@ -5314,53 +5582,10 @@ int main(int argc, char** argv) {
         if (pad > 0) out_buf.append(size_t(pad), ' ');
         out_buf.append("\x1b[38;2;150;175;205m");
         out_buf.append(top_r);
-        out_buf.append("\r\n");
 
         // Main Half-Block Canvas (Rows 2 .. rows-2)
-        // Quantize to 64 levels/channel (262k colors) + space optimization when top==bot
-        uint32_t last_fg = 0xFFFFFFFFu, last_bg = 0xFFFFFFFFu;
-        int cell_rows = H / 2;
-        for (int cy_r = 0; cy_r < cell_rows; ++cy_r) {
-            size_t row_top = size_t(cy_r * 2) * W;
-            size_t row_bot = size_t(cy_r * 2 + 1) * W;
-            for (int x = 0; x < W; ++x) {
-                uint8_t tr = to_u8(cv.r[row_top + x]) & 0xFCu;
-                uint8_t tg = to_u8(cv.g[row_top + x]) & 0xFCu;
-                uint8_t tb = to_u8(cv.b[row_top + x]) & 0xFCu;
-                uint8_t br = to_u8(cv.r[row_bot + x]) & 0xFCu;
-                uint8_t bg = to_u8(cv.g[row_bot + x]) & 0xFCu;
-                uint8_t bb = to_u8(cv.b[row_bot + x]) & 0xFCu;
-                uint32_t fg = (uint32_t(tr) << 16) | (uint32_t(tg) << 8) | tb;
-                uint32_t bgk = (uint32_t(br) << 16) | (uint32_t(bg) << 8) | bb;
-                if (fg == bgk) {
-                    if (bgk != last_bg) {
-                        out_buf.append("\x1b[48;2;");
-                        append_u8(out_buf, br); out_buf.push_back(';');
-                        append_u8(out_buf, bg); out_buf.push_back(';');
-                        append_u8(out_buf, bb); out_buf.push_back('m');
-                        last_bg = bgk;
-                    }
-                    out_buf.push_back(' ');
-                } else {
-                    if (fg != last_fg) {
-                        out_buf.append("\x1b[38;2;");
-                        append_u8(out_buf, tr); out_buf.push_back(';');
-                        append_u8(out_buf, tg); out_buf.push_back(';');
-                        append_u8(out_buf, tb); out_buf.push_back('m');
-                        last_fg = fg;
-                    }
-                    if (bgk != last_bg) {
-                        out_buf.append("\x1b[48;2;");
-                        append_u8(out_buf, br); out_buf.push_back(';');
-                        append_u8(out_buf, bg); out_buf.push_back(';');
-                        append_u8(out_buf, bb); out_buf.push_back('m');
-                        last_bg = bgk;
-                    }
-                    out_buf.append("\xe2\x96\x80"); // ▀
-                }
-            }
-            out_buf.append("\r\n");
-        }
+        screen.append(out_buf, cv, 2);
+        out_buf.append("\x1b[").append(std::to_string(2 + H / 2)).append(";1H");
 
         // Bottom Cinematic Bar 1: Live 24-Band Golden Audio Spectrum!
         static const char* BARS[9] = {" ", "\xe2\x96\x81", "\xe2\x96\x82", "\xe2\x96\x83",
@@ -5414,12 +5639,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Cap at ~60 FPS
-        auto elapsed = std::chrono::steady_clock::now() - now;
-        auto target = std::chrono::microseconds(25000);
-        if (elapsed < target) {
-            std::this_thread::sleep_for(target - elapsed);
-        }
+        // 60 FPS: frames start on a fixed beat; after a late frame the next one starts at once
+        next_frame = std::max(next_frame + std::chrono::nanoseconds(1'000'000'000 / 60), std::chrono::steady_clock::now());
+        std::this_thread::sleep_until(next_frame);
     }
 
     if (g_audio_pid > 0) {
