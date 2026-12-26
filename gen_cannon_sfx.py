@@ -1,3 +1,6 @@
+#!/usr/bin/env python3
+"""Synthesizes cannon_sfx.wav, the shot that the space bar fires during the show."""
+from pathlib import Path
 import numpy as np, wave
 from scipy import signal
 SR = 44100
@@ -14,6 +17,6 @@ crack = signal.lfilter(b2, a2, noise) * np.exp(-t * 16.0) * 0.9
 sig = np.tanh((sub * 1.4 + blast * 1.5 + crack) * 1.4) * 0.88
 pcm = np.clip(sig * 32767.0, -32768, 32767).astype(np.int16)
 stereo = np.column_stack([pcm, pcm])
-with wave.open("/tmp/pirates_show/cannon_sfx.wav", "wb") as wf:
+with wave.open(str(Path(__file__).resolve().parent / "cannon_sfx.wav"), "wb") as wf:
     wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(SR)
     wf.writeframes(stereo.tobytes())

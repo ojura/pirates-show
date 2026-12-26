@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -3510,13 +3511,21 @@ struct CannonShot {
     bool splashed = false;
 };
 
+// The folder of the running program. The sound files are next to it.
+static std::string show_dir() {
+    std::error_code ec;
+    const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    return ec ? std::string(".") : exe.parent_path().string();
+}
+
 int main(int argc, char** argv) {
     std::signal(SIGINT, handle_sig);
     std::signal(SIGTERM, handle_sig);
     std::signal(SIGWINCH, handle_sig);
     std::signal(SIGCHLD, SIG_IGN);
 
-    std::string wav_path = (argc > 1) ? argv[1] : "/tmp/pirates_show/soundtrack.wav";
+    const std::string cannon_path = show_dir() + "/cannon_sfx.wav";
+    std::string wav_path = (argc > 1) ? argv[1] : show_dir() + "/soundtrack.wav";
     bool no_audio = false;
     bool render_raw = false;
     int raw_fps = 60;
@@ -3663,7 +3672,7 @@ int main(int argc, char** argv) {
                         if (sfx == 0) {
                             int dn = open("/dev/null", O_RDWR);
                             if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
-                            execlp("pw-play", "pw-play", "/tmp/pirates_show/cannon_sfx.wav", (char*)nullptr);
+                            execlp("pw-play", "pw-play", cannon_path.c_str(), (char*)nullptr);
                             _exit(0);
                         }
                     }
