@@ -1,0 +1,38 @@
+name: Release
+
+# Pushing a version tag renders the show and publishes the video as a release.
+# The README links to the video of the latest release.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ARCH: x86-64-v3
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg python3-numpy python3-scipy
+
+      - name: Build
+        run: ./build.sh
+
+      - name: Render the video
+        run: ./render.sh pirates-show.mp4
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "$GITHUB_REF_NAME" \
+            pirates-show.mp4
