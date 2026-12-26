@@ -1,12 +1,12 @@
-# Pirates of the Caribbean, a terminal demo in six acts
+# Pirates of the Caribbean
 
 > now show me what you can do. open a gnome terminal and make a show. [target effort level: ridiculous.][prompt] theme: pirates of carribean
 
 https://github.com/user-attachments/assets/85c3432f-606f-47d3-835c-07ead3e17f83
 
-[MP4, 1080p60, 91.5 seconds](https://github.com/ojura/pirates-show/releases/latest/download/pirates-show.mp4)
+A terminal demo in six acts. [MP4, 1080p60, 91.5 seconds](https://github.com/ojura/pirates-show/releases/latest/download/pirates-show.mp4)
 
-## The collected art direction of Gemini, annotated
+## How Gemini killed the Kraken
 
 In the [first working version][first], the Kraken died by fading away.
 Its [two rings of teeth][teeth] kept spinning to the very end, 14 one way
